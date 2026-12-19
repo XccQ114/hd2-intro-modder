@@ -1,6 +1,6 @@
 # hd2-intro-modder
 
-> **当前版本 v1.3.2**（2026-11-26）｜ 变更历史见 [CHANGELOG.md](CHANGELOG.md)
+> **当前版本 v1.3.3**（2026-12-19）｜ 变更历史见 [CHANGELOG.md](CHANGELOG.md)
 
 把一段 MP4 打包成《绝地潜兵 2》开场动画替换 mod（一条命令）。
 
@@ -44,7 +44,7 @@
 1. 注册免费 Audiokinetic 账号：https://www.audiokinetic.com/ （页面右上角 Sign Up）。
 2. 下载并安装 **Wwise Launcher**：https://www.audiokinetic.com/download/ ，登录。
 3. Launcher → 「Install」页 → 选择版本 **2025.1.2**（推荐：与随包工程同版本；**2025.1.2 或更高**均可，2026.1.3 (BETA) 也已实测可用）→ 点 Install。
-4. 安装路径保持默认 `C:\Audiokinetic`（脚本会递归扫描该目录）。若装在别处，首次运行用 `-Wwise <WwiseConsole.exe 路径>` 参数指定，脚本会记到 `config.json`。
+4. 安装路径保持默认 `C:\Audiokinetic`（脚本会递归扫描该目录）。**装在别处也能用**：v1.3.3 起脚本会从桌面/开始菜单快捷方式解析真实路径，并扫各盘根目录下的 `Audiokinetic`；仍找不到时用 `-Wwise <WwiseConsole.exe 路径>` 参数指定（会记到 `config.json`），或把该目录复制到项目根的 `Wwise\` 下。
 5. 组件**只需勾选 Wwise Authoring**：SDK 和各平台组件都不需要——本工具只用命令行转换工具 `WwiseConsole.exe`，不装 SDK 更省磁盘。
 6. 装完检查：`C:\Audiokinetic\Wwise<版本号>\Authoring\x64\Release\bin\WwiseConsole.exe` 存在即成功。
 
@@ -151,7 +151,7 @@ flags 不是随便一个数，它跟编码参数绑定（本机实测 `/V` → f
 
 # hd2-intro-modder
 
-> **Current version v1.3.2** (2026-11-26) | see [CHANGELOG.md](CHANGELOG.md) for what changed
+> **Current version v1.3.3** (2026-12-19) | see [CHANGELOG.md](CHANGELOG.md) for what changed
 
 Turn a MP4 into a Helldivers 2 intro-replacement mod (one command).
 
@@ -195,7 +195,7 @@ Built-in (no install): binktest tools, packager scripts, the base container temp
 1. Create a free Audiokinetic account: https://www.audiokinetic.com/ (Sign Up, top right).
 2. Download and install **Wwise Launcher**: https://www.audiokinetic.com/download/ , then sign in.
 3. In the Launcher open the **Install** tab, pick version **2025.1.2** (recommended - same version as the bundled project; **2025.1.2 or newer** works, and 2026.1.3 (BETA) is verified too), click Install.
-4. Keep the default install path `C:\Audiokinetic` (the script scans this folder recursively). If you install elsewhere, point the script at it once with `-Wwise <path to WwiseConsole.exe>`; the path is remembered in `config.json`.
+4. Keep the default install path `C:\Audiokinetic` (the script scans this folder recursively). **Installed elsewhere?** Since v1.3.3 the script resolves the real path from the Desktop/Start-menu shortcut and also scans every drive's `Audiokinetic` folder; if that still misses, pass `-Wwise <path to WwiseConsole.exe>` once (remembered in `config.json`), or copy that folder into the project's `Wwise\`.
 5. Components: **only Wwise Authoring is needed** - no SDK or platform packages. This tool only uses the CLI converter `WwiseConsole.exe`, so skipping the SDK saves disk space.
 6. Verify after install: `C:\Audiokinetic\Wwise<version>\Authoring\x64\Release\bin\WwiseConsole.exe` should exist.
 

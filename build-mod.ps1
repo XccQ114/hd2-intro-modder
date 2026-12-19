@@ -255,6 +255,66 @@ function Describe-Flags([uint32]$Flags, [string]$Magic = '') {
     return ($parts -join ', ')
 }
 
+# A BINK track the encoder never actually carried shows up as a full-length WAV of zeros:
+# BinkExtractAudio writes the file happily, the old checks (exists? non-empty?) pass, and the
+# pipeline ships a silent mod. Parse the WAV header for format/duration and sample the data so
+# the run says so out loud.
+function Get-WavInfo([string]$Path) {
+    $info = @{ Ok = $false; Seconds = 0.0; Rate = 0; Channels = 0; Bits = 0; DataBytes = 0; Silent = $false }
+    if (-not (Test-Path -LiteralPath $Path)) { return $info }
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $br = New-Object System.IO.BinaryReader($fs)
+        if ([System.Text.Encoding]::ASCII.GetString($br.ReadBytes(4)) -ne 'RIFF') { return $info }
+        [void]$br.ReadUInt32()
+        if ([System.Text.Encoding]::ASCII.GetString($br.ReadBytes(4)) -ne 'WAVE') { return $info }
+        $rate = 0; $ch = 0; $bits = 0; $dataSize = 0; $dataPos = -1
+        while ($fs.Position -le ($fs.Length - 8)) {
+            $id = [System.Text.Encoding]::ASCII.GetString($br.ReadBytes(4))
+            $size = [int64]$br.ReadUInt32()
+            if ($id -eq 'fmt ') {
+                [void]$br.ReadUInt16()
+                $ch = [int]$br.ReadUInt16()
+                $rate = [int]$br.ReadUInt32()
+                [void]$br.ReadUInt32()
+                [void]$br.ReadUInt16()
+                $bits = [int]$br.ReadUInt16()
+                $rest = $size - 16
+                if ($rest -gt 0) { [void]$br.ReadBytes([int]$rest) }
+            } elseif ($id -eq 'data') {
+                $dataSize = $size
+                $dataPos = $fs.Position
+                break
+            } else {
+                if ($size -le 0) { break }
+                [void]$fs.Seek($size, [System.IO.SeekOrigin]::Current)
+            }
+        }
+        $info.Rate = $rate; $info.Channels = $ch; $info.Bits = $bits; $info.DataBytes = $dataSize
+        $bytesPerSec = $rate * $ch * [Math]::Max(1, $bits) / 8
+        if ($bytesPerSec -gt 0 -and $dataSize -gt 0) { $info.Seconds = [math]::Round($dataSize / $bytesPerSec, 2) }
+        if ($dataPos -ge 0 -and $dataSize -gt 0) {
+            # sample up to 64 KB from the start and from the middle; all-zero in both = silent
+            $allZero = $true
+            foreach ($off in @($dataPos, [int64]($dataPos + [math]::Floor($dataSize / 2)))) {
+                $take = [int][Math]::Min(65536, $dataSize)
+                [void]$fs.Seek($off, [System.IO.SeekOrigin]::Begin)
+                $buf = $br.ReadBytes($take)
+                foreach ($by in $buf) { if ($by -ne 0) { $allZero = $false; break } }
+                if (-not $allZero) { break }
+            }
+            $info.Silent = $allZero
+        }
+        $info.Ok = ($rate -gt 0 -and $ch -gt 0 -and $dataSize -gt 0)
+    } catch {
+        return $info
+    } finally {
+        if ($fs) { $fs.Dispose() }
+    }
+    return $info
+}
+
 function Find-Python {
     # 1. via PATH (python / py launcher)
     foreach ($c in @('python','py')) {
@@ -293,9 +353,46 @@ function Find-WwiseConsole {
         $hits += Get-ChildItem -LiteralPath $Wwise -Recurse -Filter WwiseConsole.exe -ErrorAction SilentlyContinue
     }
     if ($cfg.wwise -and (Test-Path -LiteralPath $cfg.wwise)) { return ([string]$cfg.wwise) }
-    foreach ($d in @((Join-Path $Root 'Wwise'), 'C:\Audiokinetic', 'C:\Program Files\Audiokinetic')) {
+    foreach ($d in @((Join-Path $Root 'Wwise'), 'C:\Audiokinetic', 'C:\Program Files\Audiokinetic', 'C:\Program Files (x86)\Audiokinetic')) {
         if (Test-Path -LiteralPath $d) {
             $hits += Get-ChildItem -LiteralPath $d -Recurse -Filter WwiseConsole.exe -ErrorAction SilentlyContinue
+        }
+    }
+    # Wwise Launcher happily installs outside C:\Audiokinetic (any drive, any folder), and then
+    # the list above finds nothing while the desktop shortcut still opens it - the first user
+    # report of exactly that. Look where the shortcuts point, then at every drive root.
+    if (-not $hits) {
+        try {
+            $ws = New-Object -ComObject WScript.Shell
+            $lnkDirs = @(
+                [Environment]::GetFolderPath('Desktop'),
+                [Environment]::GetFolderPath('CommonDesktopDirectory'),
+                [Environment]::GetFolderPath('Programs'),
+                [Environment]::GetFolderPath('CommonPrograms')
+            )
+            foreach ($ld in $lnkDirs) {
+                if (-not $ld -or -not (Test-Path -LiteralPath $ld)) { continue }
+                foreach ($lnk in @(Get-ChildItem -LiteralPath $ld -Recurse -Filter '*.lnk' -ErrorAction SilentlyContinue)) {
+                    try {
+                        $target = [string]$ws.CreateShortcut($lnk.FullName).TargetPath
+                        if (-not $target) { continue }
+                        $td = Split-Path -Parent $target
+                        if (-not $td -or -not (Test-Path -LiteralPath $td)) { continue }
+                        $direct = Join-Path $td 'WwiseConsole.exe'
+                        if (Test-Path -LiteralPath $direct) { $hits += (Get-Item -LiteralPath $direct) }
+                    } catch { }
+                }
+                if ($hits) { break }
+            }
+        } catch { }
+    }
+    if (-not $hits) {
+        foreach ($drv in @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
+            if (-not $drv.Root) { continue }
+            $p = Join-Path $drv.Root 'Audiokinetic'
+            if (Test-Path -LiteralPath $p) {
+                $hits += Get-ChildItem -LiteralPath $p -Recurse -Filter WwiseConsole.exe -ErrorAction SilentlyContinue
+            }
         }
     }
     if ($hits) { return $hits[0].FullName }
@@ -550,7 +647,9 @@ if ($Wem) {
     if ($verboseDeps) { W "  [OK]   wproj: $wproj" "Green" }
 } else {
     if (-not $ww)  { W "  [MISS] WwiseConsole.exe (Wwise, free, needs Audiokinetic account; recommended 2025.1.2 or newer)" "Red"
-                     W "         download: https://www.audiokinetic.com/download/  (install, then rerun)" "Red" }
+                     W "         download: https://www.audiokinetic.com/download/  (install, then rerun)" "Red"
+                     W "         Installed somewhere else? pass -Wwise <path to WwiseConsole.exe>, or copy the" "DarkGray"
+                     W "         folder that contains WwiseConsole.exe into: $Root\Wwise" "DarkGray" }
     if (-not $wproj) { W "  [MISS] Wwise Audio Conversion project (.wproj) - create in Wwise Authoring (Audio Conversion template), or pass -Wproj" "Red" }
     W "         OR pass a ready-made .wem via -Wem to skip Wwise entirely." "Yellow"
 }
@@ -817,6 +916,34 @@ if ($Wem) {
     & $BinkWorkExe $Bk2 $Wav
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $Wav) -or (Get-Item -LiteralPath $Wav).Length -eq 0) {
         W "  [FATAL] audio extract failed (video has no audio track?) - pass -Wem with a ready-made wem" "Red"; Stop-Script 1
+    }
+    # A track that came out silent still produces a "valid" mod - with no sound. Say it out loud
+    # instead of shipping a silent intro (the first external report of this was "video replaced
+    # but there is no sound at all").
+    $wavInfo = Get-WavInfo $Wav
+    if ($wavInfo.Ok) {
+        W ("  [i]    track: {0} Hz, {1} ch, {2}-bit, {3}s" -f $wavInfo.Rate, $wavInfo.Channels, $wavInfo.Bits, $wavInfo.Seconds) "DarkGray"
+        if ($wavInfo.Silent) {
+            W "  [WARN] the extracted track is silent (every sampled byte is zero)." "Yellow"
+            W "         The mod will install fine and play with NO sound. The usual cause is a source" "Yellow"
+            W "         whose audio never reached the .bk2 - re-encode the source with a plain stereo" "Yellow"
+            W "         AAC/MP3 track, or pass -Wem with a ready-made wem." "DarkGray"
+        }
+        if ($ffprobeExe -and $wavInfo.Seconds -gt 0) {
+            $prevEap2 = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $durRaw = (& $ffprobeExe -v error -show_entries format=duration -of csv=p=0 $SrcVideo 2>$null | Out-String).Trim()
+                $vidSec = 0.0
+                if ([double]::TryParse($durRaw, [ref]$vidSec) -and $vidSec -gt 1) {
+                    if ($wavInfo.Seconds -lt ($vidSec * 0.5)) {
+                        W ("  [WARN] the track is only {0:N1}s of the video's {1:N1}s - it will fall silent early." -f $wavInfo.Seconds, $vidSec) "Yellow"
+                    }
+                }
+            } catch { } finally { $ErrorActionPreference = $prevEap2 }
+        }
+    } else {
+        W "  [WARN] could not read the extracted WAV header - audio duration unknown." "Yellow"
     }
     W "  converting wav -> wem (Wwise Vorbis)..." "Yellow"
     $Wsources = Join-Path $Out 'wsources.xml'

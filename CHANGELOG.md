@@ -1,6 +1,22 @@
 # Changelog
 
-Versions follow the GitHub Releases (`v1.0.0` … `v1.3.2`). Only user-visible changes are listed.
+Versions follow the GitHub Releases (`v1.0.0` … `v1.3.3`). Only user-visible changes are listed.
+
+## v1.3.3 — 2026-12-19
+
+- **Wwise installed outside `C:\Audiokinetic` is now found.** A user report: Wwise was installed
+  somewhere else, the dependency scan said `[MISS] WwiseConsole.exe`, yet the desktop shortcut
+  still opened it. `Find-WwiseConsole` now also resolves the target of `.lnk` files on the
+  Desktop / Start menu, scans every drive's `Audiokinetic` folder, and checks
+  `C:\Program Files (x86)\Audiokinetic`. The `[MISS]` message now says what to do: pass
+  `-Wwise <path to WwiseConsole.exe>` or copy the folder into the project's `Wwise\`.
+- **Silent audio no longer ships unnoticed.** The audio stage only checked "the wav exists and is
+  not empty", so a full-length all-zero track produced a mod that installs fine and plays with no
+  sound. The new `Get-WavInfo` parses the RIFF header (rate / channels / bits / duration) and
+  samples the data; a silent track, an unreadable header, or a track shorter than half the video
+  now prints a `[WARN]` with the fix. (Reported: "video replaced but there is no sound at all".)
+- The audio-stage log now prints the track it extracted:
+  `[i] track: 48000 Hz, 2 ch, 16-bit, 87.0s`.
 
 ## v1.3.2 — 2026-11-26
 

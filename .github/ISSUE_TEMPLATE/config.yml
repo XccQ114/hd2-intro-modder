@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 使用说明 / 常见问题（README）
+    url: https://github.com/XccQ114/hd2-intro-modder/blob/main/README.md
+    about: 安装依赖、flags 校验失败怎么办、RAD 2026.11 已知问题都在这里
+  - name: 更新日志（CHANGELOG）
+    url: https://github.com/XccQ114/hd2-intro-modder/blob/main/CHANGELOG.md
+    about: 先看有没有已经是已知问题、以及是否已在新版本修掉

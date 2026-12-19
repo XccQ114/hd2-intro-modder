@@ -1,0 +1,105 @@
+name: 故障反馈 / Bug report
+description: 打包失败、成品异常，或依赖扫描报 [MISS]
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        中文或英文都可以。**必填项填不全的话，很可能只能来回问** —— 下面每一项都对应一次真实的反馈往返。
+
+        > 提示：日志里会有你的本机路径（用户名、盘符）。介意的话打码，但请保留文件名与版本号。
+
+  - type: input
+    id: tool_version
+    attributes:
+      label: 工具版本
+      description: Release 标签（如 v1.3.3），或 hd2-intro-modder.exe 右键→属性→详细信息 里的文件版本
+      placeholder: v1.3.3
+    validations:
+      required: true
+
+  - type: dropdown
+    id: stage
+    attributes:
+      label: 卡在哪一步
+      options:
+        - 依赖扫描 / 启动（出现 [MISS] 或 [WARN]）
+        - "[1/4] 编码 / flags 校验"
+        - "[2/4] 音频（提音轨 / Wwise 转换）"
+        - "[3/4] 封装"
+        - "[4/4] 全帧解码"
+        - 打包成功，但游戏内异常（无声 / 花屏 / 崩溃 / mod 不生效）
+        - 其它
+    validations:
+      required: true
+
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: 发生了什么
+      description: 一句话说明现象 + 你期望的结果。如果有报错文字，原文贴在这里。
+    validations:
+      required: true
+
+  - type: textarea
+    id: log
+    attributes:
+      label: 完整日志
+      description: |
+        `log\build-mod-<日期时间>.log` 的全文（直接把文件拖进这个框）。
+        如果断在 flags 校验，请把 `log\flags-mismatch-<日期时间>.txt` 也一起贴。
+      render: text
+    validations:
+      required: true
+
+  - type: input
+    id: radvideo
+    attributes:
+      label: RAD Video Tools 版本
+      description: radvideo64.exe 右键→属性→详细信息→文件版本。已知 2026.11 会写出 flags=0x08040012 并被工具拒绝，请装 2026.06 或更早。
+      placeholder: "2025.05 / 2026.06"
+    validations:
+      required: true
+
+  - type: input
+    id: wwise
+    attributes:
+      label: Wwise 版本 + 安装路径
+      description: 例如 2025.1.2 @ C:\Audiokinetic。装在非默认位置请写完整路径（脚本 1.3.3 起会从快捷方式自动探测）。
+      placeholder: "2025.1.2 @ C:\\Audiokinetic"
+
+  - type: input
+    id: ffmpeg
+    attributes:
+      label: ffmpeg 版本
+      description: 运行 `ffmpeg -version` 的第一行，或写「项目 deps 里自带的」
+
+  - type: input
+    id: game_version
+    attributes:
+      label: 游戏版本
+      description: Helldivers 2 的版本号
+
+  - type: textarea
+    id: source_video
+    attributes:
+      label: 源视频信息
+      description: 分辨率、帧率、编码格式、有没有音轨（例如 1920x1080 / 30fps / H.264 / 有 AAC 立体声）
+
+  - type: textarea
+    id: data_dir
+    attributes:
+      label: data 目录里的媒体包文件
+      description: |
+        `Helldivers 2\data\` 下 `9ba626afa44a3aa3.*` 的文件名与大小；装了别的 mod 也请列出。
+        （patch 编号必须 0..N 连续无空洞，否则游戏不读后续编号。）
+
+  - type: checkboxes
+    id: self_check
+    attributes:
+      label: 自查
+      options:
+        - label: 我没有手动用 RAD 图形界面编码后直接丢进 output\（那条路不传 /V6344）
+        - label: 我确认 patch 编号 0..N 连续无空洞
+        - label: 我知道我贴的日志里有本机路径
