@@ -53,7 +53,7 @@
 `Find-Python`：依次试 `python`、`py`，用 `--version` 验证；都不可用时扫常见绝对路径（`%LOCALAPPDATA%\Python\bin\python.exe`、`C:\Python*\python.exe` 等）。封装只用标准库，**不需要 lz4**。
 
 ### 4. WwiseConsole.exe（外部，只检测不自动装）
-`Find-WwiseConsole` 按序找：`-Wwise` 参数 → `config.json` → 包内 `Wwise\` → `C:\Audiokinetic`、`C:\Program Files\Audiokinetic`（递归找 `WwiseConsole.exe`）。
+`Find-WwiseConsole` 按序找：`-Wwise` 参数 → `config.json` → 包内 `Wwise\` → `C:\Audiokinetic`、`C:\Program Files\Audiokinetic`、`C:\Program Files (x86)\Audiokinetic` → 桌面/开始菜单快捷方式指向的目录（同目录有 `WwiseConsole.exe` 才命中）→ 各盘根 `Audiokinetic`（递归找 `WwiseConsole.exe`）。Wwise Launcher 的快捷方式通常指向 Launcher 自己，同目录没有 Console，所以命中不了，靠各盘扫描或 `-Wwise`。`tools\deps.ps1` 的 `Find-WwiseConsolePath` 用同一套顺序（GUI 依赖面板）。
 
 ### 5. wproj 项目（已内置两套，按 Wwise 版本选用）
 `Find-Wproj` 按序找：`-Wproj` 参数 → `config.json`（仅当它记录的工程**不高于**当前 Wwise 主版本时才沿用）→ **按 Wwise 主版本选内置工程**（≥2026 用 `wwise-project\intro-convert-2026\`，否则用 `wwise-project\intro-convert\`）→ 包根递归 `*.wproj` 兜底。

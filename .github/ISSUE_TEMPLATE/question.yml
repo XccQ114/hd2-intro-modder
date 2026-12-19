@@ -1,0 +1,38 @@
+name: 使用/安装问题 Question
+description: 依赖装不上、流程看不懂、想确认某个现象是否正常（不是报错也欢迎提）
+title: "[question] "
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提问前先看一眼 [README](https://github.com/XccQ114/hd2-intro-modder/blob/main/README.md) 和
+        [CHANGELOG](https://github.com/XccQ114/hd2-intro-modder/blob/main/CHANGELOG.md) —— 常见问题
+        （Wwise 装在非默认路径、RAD 2026.11 的 flags、没声音、patch 编号链）那里都有答案。
+
+  - type: input
+    id: tool_version
+    attributes:
+      label: 工具版本
+      description: Release 标签（如 v1.3.4），或 hd2-intro-modder.exe 属性里的文件版本
+      placeholder: v1.3.4
+
+  - type: textarea
+    id: question
+    attributes:
+      label: 问题
+      description: 你在哪一步卡住了 / 想确认什么？把屏幕上的原文或截图放这里。
+    validations:
+      required: true
+
+  - type: textarea
+    id: tried
+    attributes:
+      label: 你已经试过什么
+      description: 例如装过哪个版本、改了哪个设置、看没看过 README 的哪一节
+
+  - type: input
+    id: environment
+    attributes:
+      label: 环境
+      description: Windows 版本、Wwise 版本与安装路径、RAD Video Tools 版本（不知道可写「不知道」）

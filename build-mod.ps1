@@ -1,4 +1,4 @@
-# build-mod.ps1 - HD2 intro replacement mod generator (v1.3.0)
+# build-mod.ps1 - HD2 intro replacement mod generator (v1.3.4)
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File build-mod.ps1 -Video video.mp4
 #   powershell -ExecutionPolicy Bypass -File build-mod.ps1 -Video video.mp4 -Num 1 -Zip
@@ -269,39 +269,52 @@ function Get-WavInfo([string]$Path) {
         if ([System.Text.Encoding]::ASCII.GetString($br.ReadBytes(4)) -ne 'RIFF') { return $info }
         [void]$br.ReadUInt32()
         if ([System.Text.Encoding]::ASCII.GetString($br.ReadBytes(4)) -ne 'WAVE') { return $info }
-        $rate = 0; $ch = 0; $bits = 0; $dataSize = 0; $dataPos = -1
+        $rate = 0; $ch = 0; $bits = 0; $byteRate = 0
+        [int64]$dataSize = 0; [int64]$dataPos = -1
         while ($fs.Position -le ($fs.Length - 8)) {
             $id = [System.Text.Encoding]::ASCII.GetString($br.ReadBytes(4))
-            $size = [int64]$br.ReadUInt32()
+            [int64]$size = $br.ReadUInt32()
             if ($id -eq 'fmt ') {
                 [void]$br.ReadUInt16()
                 $ch = [int]$br.ReadUInt16()
                 $rate = [int]$br.ReadUInt32()
-                [void]$br.ReadUInt32()
+                $byteRate = [int]$br.ReadUInt32()
                 [void]$br.ReadUInt16()
                 $bits = [int]$br.ReadUInt16()
-                $rest = $size - 16
+                $rest = [int64]$size - 16
                 if ($rest -gt 0) { [void]$br.ReadBytes([int]$rest) }
             } elseif ($id -eq 'data') {
                 $dataSize = $size
-                $dataPos = $fs.Position
-                break
+                $dataPos = [int64]$fs.Position
+                # streaming writers leave 0xFFFFFFFF here: clamp to what the file really holds
+                $remain = [int64]$fs.Length - $dataPos
+                if ($dataSize -gt $remain) { $dataSize = $remain }
+                # a sane file puts fmt first; if it did not, keep walking to find it
+                if ($rate -gt 0 -and $ch -gt 0) { break }
+                [void]$fs.Seek($dataPos + $dataSize, [System.IO.SeekOrigin]::Begin)
             } else {
                 if ($size -le 0) { break }
                 [void]$fs.Seek($size, [System.IO.SeekOrigin]::Current)
             }
         }
         $info.Rate = $rate; $info.Channels = $ch; $info.Bits = $bits; $info.DataBytes = $dataSize
-        $bytesPerSec = $rate * $ch * [Math]::Max(1, $bits) / 8
+        # byteRate is the authoritative figure (ADPCM / float / 8-bit all differ from the PCM formula)
+        $bytesPerSec = if ($byteRate -gt 0) { [double]$byteRate } else { ([double]$rate * $ch * [Math]::Max(1, $bits)) / 8.0 }
         if ($bytesPerSec -gt 0 -and $dataSize -gt 0) { $info.Seconds = [math]::Round($dataSize / $bytesPerSec, 2) }
         if ($dataPos -ge 0 -and $dataSize -gt 0) {
-            # sample up to 64 KB from the start and from the middle; all-zero in both = silent
+            # Sample 8 windows spread over the data. First/middle alone called a track with a
+            # quiet intro and a quiet middle "silent" even though 90% of it was audio.
+            $win = [int64]32768
+            $step = [int64][Math]::Max([int64]1, [int64][Math]::Floor($dataSize / 8))
+            $silentByte = if ($bits -eq 8) { [byte]128 } else { [byte]0 }
             $allZero = $true
-            foreach ($off in @($dataPos, [int64]($dataPos + [math]::Floor($dataSize / 2)))) {
-                $take = [int][Math]::Min(65536, $dataSize)
+            for ($i = 0; $i -lt 8; $i++) {
+                $off = $dataPos + ($step * $i)
+                if ($off -ge ($dataPos + $dataSize)) { break }
+                $take = [int][Math]::Min($win, ($dataPos + $dataSize - $off))
                 [void]$fs.Seek($off, [System.IO.SeekOrigin]::Begin)
                 $buf = $br.ReadBytes($take)
-                foreach ($by in $buf) { if ($by -ne 0) { $allZero = $false; break } }
+                foreach ($by in $buf) { if ($by -ne $silentByte) { $allZero = $false; break } }
                 if (-not $allZero) { break }
             }
             $info.Silent = $allZero
@@ -387,12 +400,16 @@ function Find-WwiseConsole {
         } catch { }
     }
     if (-not $hits) {
+        # a mapped network drive that is offline (or an empty optical drive) can throw here, and
+        # the global ErrorActionPreference is Stop - never let the probe kill the whole run
         foreach ($drv in @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
             if (-not $drv.Root) { continue }
-            $p = Join-Path $drv.Root 'Audiokinetic'
-            if (Test-Path -LiteralPath $p) {
-                $hits += Get-ChildItem -LiteralPath $p -Recurse -Filter WwiseConsole.exe -ErrorAction SilentlyContinue
-            }
+            try {
+                $p = Join-Path $drv.Root 'Audiokinetic'
+                if (Test-Path -LiteralPath $p) {
+                    $hits += Get-ChildItem -LiteralPath $p -Recurse -Filter WwiseConsole.exe -ErrorAction SilentlyContinue
+                }
+            } catch { }
         }
     }
     if ($hits) { return $hits[0].FullName }

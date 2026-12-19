@@ -149,9 +149,44 @@ function Find-PythonPath {
 function Find-WwiseConsolePath {
     $cmd = Get-Command WwiseConsole -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
-    foreach ($d in @((Join-Path $ProjectRoot 'Wwise'), 'C:\Audiokinetic', 'C:\Program Files\Audiokinetic')) {
+    # a path saved by a previous run
+    try {
+        $cfgFile = Join-Path $ProjectRoot 'config.json'
+        if (Test-Path -LiteralPath $cfgFile) {
+            $cfgObj = Get-Content -LiteralPath $cfgFile -Raw | ConvertFrom-Json
+            $saved = [string]$cfgObj.wwise
+            if ($saved -and (Test-Path -LiteralPath $saved)) { return $saved }
+        }
+    } catch { }
+    foreach ($d in @((Join-Path $ProjectRoot 'Wwise'), 'C:\Audiokinetic', 'C:\Program Files\Audiokinetic', 'C:\Program Files (x86)\Audiokinetic')) {
         if (Test-Path -LiteralPath $d) {
             $hit = Get-ChildItem -LiteralPath $d -Recurse -Filter 'WwiseConsole.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($hit) { return $hit.FullName }
+        }
+    }
+    # keep this in step with Find-WwiseConsole in build-mod.ps1: Wwise Launcher installs
+    # anywhere, and the dependency panel used to report [MISS] for a perfectly good install.
+    try {
+        $ws = New-Object -ComObject WScript.Shell
+        foreach ($ld in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('CommonDesktopDirectory'), [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('CommonPrograms'))) {
+            if (-not $ld -or -not (Test-Path -LiteralPath $ld)) { continue }
+            foreach ($lnk in @(Get-ChildItem -LiteralPath $ld -Recurse -Filter '*.lnk' -ErrorAction SilentlyContinue)) {
+                try {
+                    $target = [string]$ws.CreateShortcut($lnk.FullName).TargetPath
+                    if (-not $target) { continue }
+                    $td = Split-Path -Parent $target
+                    if (-not $td -or -not (Test-Path -LiteralPath $td)) { continue }
+                    $direct = Join-Path $td 'WwiseConsole.exe'
+                    if (Test-Path -LiteralPath $direct) { return $direct }
+                } catch { }
+            }
+        }
+    } catch { }
+    foreach ($drv in @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
+        if (-not $drv.Root) { continue }
+        $p = Join-Path $drv.Root 'Audiokinetic'
+        if (Test-Path -LiteralPath $p) {
+            $hit = Get-ChildItem -LiteralPath $p -Recurse -Filter 'WwiseConsole.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($hit) { return $hit.FullName }
         }
     }

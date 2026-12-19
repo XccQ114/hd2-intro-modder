@@ -8,7 +8,7 @@ body:
       value: |
         中文或英文都可以。**必填项填不全的话，很可能只能来回问** —— 下面每一项都对应一次真实的反馈往返。
 
-        > 提示：日志里会有你的本机路径（用户名、盘符）。介意的话打码，但请保留文件名与版本号。
+        > 提示：日志里会有本机信息（用户名、计算机名、盘符、Windows 版本、启动命令行里的文件路径）。介意的话打码，但请保留 flags、版本号与路径结构。
 
   - type: input
     id: tool_version
@@ -24,11 +24,11 @@ body:
     attributes:
       label: 卡在哪一步
       options:
-        - 依赖扫描 / 启动（出现 [MISS] 或 [WARN]）
-        - "[1/4] 编码 / flags 校验"
-        - "[2/4] 音频（提音轨 / Wwise 转换）"
-        - "[3/4] 封装"
-        - "[4/4] 全帧解码"
+        - 依赖扫描 / 启动（[MISS] / [WARN]）
+        - "[1/4] Encoding video / flags 校验"
+        - "[2/4] Audio（提音轨 / Wwise 转换）"
+        - "[3/4] Packaging patch_N"
+        - "[4/4] Verify (full-frame decode)"
         - 打包成功，但游戏内异常（无声 / 花屏 / 崩溃 / mod 不生效）
         - 其它
     validations:
@@ -47,9 +47,8 @@ body:
     attributes:
       label: 完整日志
       description: |
-        `log\build-mod-<日期时间>.log` 的全文（直接把文件拖进这个框）。
+        `log\build-mod-<日期时间>.log` 的全文（直接把文件拖进这个框，或用记事本打开复制粘贴）。
         如果断在 flags 校验，请把 `log\flags-mismatch-<日期时间>.txt` 也一起贴。
-      render: text
     validations:
       required: true
 
@@ -57,10 +56,8 @@ body:
     id: radvideo
     attributes:
       label: RAD Video Tools 版本
-      description: radvideo64.exe 右键→属性→详细信息→文件版本。已知 2026.11 会写出 flags=0x08040012 并被工具拒绝，请装 2026.06 或更早。
-      placeholder: "2025.05 / 2026.06"
-    validations:
-      required: true
+      description: radvideo64.exe 右键→属性→详细信息→文件版本。已知 2026.11 及更新的版本会写出 flags=0x08040012 并被工具拒绝，请装 2026.06 或更早。没装就写「未安装」。
+      placeholder: "例如 2025.05 / 2026.06；没装写「未安装」"
 
   - type: input
     id: wwise
@@ -73,7 +70,7 @@ body:
     id: ffmpeg
     attributes:
       label: ffmpeg 版本
-      description: 运行 `ffmpeg -version` 的第一行，或写「项目 deps 里自带的」
+      description: 运行 `ffmpeg -version` 的第一行，或写「依赖面板下载的」/「未安装」
 
   - type: input
     id: game_version

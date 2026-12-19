@@ -56,7 +56,7 @@ LZ4 decoding is a **built-in pure-Python implementation** (`_lz4_block_decompres
 `Find-Python`: tries `python`, `py`, verified with `--version`; falls back to common absolute paths (`%LOCALAPPDATA%\Python\bin\python.exe`, `C:\Python*\python.exe`, ...). Packing uses only stdlib - **lz4 is not required**.
 
 ### 3.4 WwiseConsole.exe (external, detect-only)
-`Find-WwiseConsole` searches in order: `-Wwise` arg → `config.json` → bundled `Wwise\` → `C:\Audiokinetic`, `C:\Program Files\Audiokinetic` (recursive).
+`Find-WwiseConsole` searches in order: `-Wwise` arg → `config.json` → bundled `Wwise\` → `C:\Audiokinetic`, `C:\Program Files\Audiokinetic`, `C:\Program Files (x86)\Audiokinetic` → directories of Desktop / Start-menu shortcuts (only when `WwiseConsole.exe` sits in that same directory) → each drive's `Audiokinetic` folder (recursive). The Wwise Launcher shortcut usually points at the Launcher itself, which has no Console next to it, so it will not hit - the drive scan or `-Wwise` does. `tools\deps.ps1`'s `Find-WwiseConsolePath` follows the same order (GUI dependency panel).
 
 ### 3.5 wproj project (two bundled, picked by Wwise version)
 `Find-Wproj`: `-Wproj` arg → `config.json` (reused only when the project it records is **not newer** than the installed Wwise major) → **a bundled project chosen by Wwise major** (`wwise-project\intro-convert-2026\` for >= 2026, otherwise `wwise-project\intro-convert\`) → recursive `*.wproj` under the package root as a fallback.

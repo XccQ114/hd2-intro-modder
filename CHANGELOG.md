@@ -1,6 +1,27 @@
 # Changelog
 
-Versions follow the GitHub Releases (`v1.0.0` … `v1.3.3`). Only user-visible changes are listed.
+Versions follow the GitHub Releases (`v1.0.0` … `v1.3.4`). Only user-visible changes are listed.
+
+## v1.3.4 — 2026-12-19
+
+Red-team pass over the v1.3.3 release (code, artefacts, issue template):
+
+- `tools\deps.ps1` now uses the same Wwise lookup as `build-mod.ps1` (saved config path,
+  `Program Files (x86)`, Desktop/Start-menu shortcuts, every drive's `Audiokinetic`). The GUI
+  dependency panel no longer reports `[MISS] WwiseConsole.exe` for an install outside
+  `C:\Audiokinetic` while the build script finds it.
+- Issue template: the log field dropped `render: text` (GitHub disables file drop in that mode,
+  but the description told people to drag the file in); RAD Video Tools version is optional
+  now (a `[MISS]` report from the dependency scan has no version to fill in); the privacy note
+  lists machine name / Windows version / command line as well; the stage labels mirror the log
+  text; a **Question** template was added so disabling blank issues no longer locks out
+  questions.
+- `Get-WavInfo`: clamp a streaming `0xFFFFFFFF` data size to the real remainder of the file,
+  use `byteRate` for the duration (ADPCM/float/8-bit), keep scanning when `data` precedes
+  `fmt `, sample 8 windows instead of 2 (a quiet intro no longer looks like a silent track),
+  treat `0x80` as silence for 8-bit PCM, and use 64-bit arithmetic for the sample window.
+- Docs: the Wwise lookup order is updated in `HOW-IT-WORKS` (cn/en); the README no longer
+  claims every shortcut resolves.
 
 ## v1.3.3 — 2026-12-19
 
@@ -14,9 +35,9 @@ Versions follow the GitHub Releases (`v1.0.0` … `v1.3.3`). Only user-visible c
   not empty", so a full-length all-zero track produced a mod that installs fine and plays with no
   sound. The new `Get-WavInfo` parses the RIFF header (rate / channels / bits / duration) and
   samples the data; a silent track, an unreadable header, or a track shorter than half the video
-  now prints a `[WARN]` with the fix. (Reported: "video replaced but there is no sound at all".)
+  now prints a `[WARN]` (the silent-track case also says how to fix it). (Reported: "video replaced but there is no sound at all".)
 - The audio-stage log now prints the track it extracted:
-  `[i] track: 48000 Hz, 2 ch, 16-bit, 87.0s`.
+  `[i] track: 48000 Hz, 2 ch, 16-bit, 87s`.
 
 ## v1.3.2 — 2026-11-26
 
