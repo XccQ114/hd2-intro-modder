@@ -33,27 +33,88 @@ using System.Windows.Forms;
 // Global attributes must sit after the using directives and before the namespace.
 [assembly: System.Reflection.AssemblyTitle("hd2-intro-modder")]
 [assembly: System.Reflection.AssemblyProduct("hd2-intro-modder")]
-[assembly: System.Reflection.AssemblyVersion("1.3.4.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.4.0")]
+[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.4.0.0")]
 
 namespace Hd2IntroModder
 {
+    // Layout coordinates are 96-DPI pixels. System fonts already use the process
+    // DPI, so scale geometry once and leave point sizes alone.
+    internal static class DpiLayout
+    {
+        internal static void Apply(Form form)
+        {
+            using (Graphics screen = Graphics.FromHwnd(IntPtr.Zero))
+                Fit(form, screen.DpiX / 96f, Screen.PrimaryScreen.WorkingArea.Size);
+        }
+
+        internal static void Fit(Form form, float scale, Size workArea)
+        {
+            Size design = form.ClientSize;
+            if (scale != 1f)
+            {
+                form.Scale(new SizeF(scale, scale));
+                // DataGridView columns are not child controls.
+                foreach (Control child in form.Controls)
+                {
+                    DataGridView grid = child as DataGridView;
+                    if (grid == null) continue;
+                    grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize;
+                    foreach (DataGridViewColumn column in grid.Columns)
+                    {
+                        if (column.AutoSizeMode == DataGridViewAutoSizeColumnMode.Fill)
+                            column.MinimumWidth = (int)Math.Round(column.MinimumWidth * scale);
+                        else
+                            column.Width = (int)Math.Round(column.Width * scale);
+                    }
+                }
+            }
+
+            // Windows may already have capped the form to the screen during Scale.
+            Size content = new Size((int)Math.Round(design.Width * scale),
+                                    (int)Math.Round(design.Height * scale));
+            Size frame = form.Size - form.ClientSize;
+            Size target = content + frame;
+            if (target.Width <= workArea.Width && target.Height <= workArea.Height) return;
+
+            // Keep even the widest action fully visible when scrolled into view.
+            int maxButton = workArea.Width - frame.Width - SystemInformation.VerticalScrollBarWidth;
+            foreach (Control child in form.Controls)
+                if (child is Button && maxButton > 0 && child.Width > maxButton)
+                    child.Width = maxButton;
+            form.AutoScrollMinSize = content;
+            form.MinimumSize = new Size(Math.Min(form.MinimumSize.Width, workArea.Width),
+                                        Math.Min(form.MinimumSize.Height, workArea.Height));
+            form.Size = new Size(Math.Min(target.Width, workArea.Width),
+                                 Math.Min(target.Height, workArea.Height));
+        }
+    }
+
     public class MainForm : Form
     {
         private TextBox txtVideo;
         private TextBox txtWem;
         private NumericUpDown numPatch;
         private CheckBox chkZip;
+        private CheckBox chkForceRebuild;
         private Button btnStart;
         private Button btnOpenOut;
         private Button btnDeps;
         private RichTextBox txtLog;
         private Label lblStatus;
         private Label lblHint;
+        private Label lblCacheL1;
+        private Label lblCacheL2;
+        private Label lblCacheUsage;
+        private Button btnCache;
+        private Button btnDeployment;
 
         private string rootDir = "";
         private string scriptPath = "";
+        private string cacheScriptPath = "";
         private Process proc;
+        private bool cacheBusy;
+        private volatile bool skippedVideoCheck;
 
         private const int MaxLogChars = 400000;   // keep the RichTextBox responsive
 
@@ -71,7 +132,7 @@ namespace Hd2IntroModder
 
         public MainForm()
         {
-            Text = "hd2-intro-modder - HD2 intro mod generator";
+            Text = "hd2-intro-modder 1.4.0 - HD2 intro mod generator";
             ClientSize = new Size(860, 640);
             MinimumSize = new Size(720, 500);
             StartPosition = FormStartPosition.CenterScreen;
@@ -126,6 +187,12 @@ namespace Hd2IntroModder
             chkZip.Location = new Point(14, 106);
             chkZip.AutoSize = true;
             Controls.Add(chkZip);
+
+            chkForceRebuild = new CheckBox();
+            chkForceRebuild.Text = "本次强制重编（忽略现有缓存，成功后更新缓存）";
+            chkForceRebuild.Location = new Point(170, 106);
+            chkForceRebuild.AutoSize = true;
+            Controls.Add(chkForceRebuild);
 
             Label l4 = new Label();
             l4.Text = "现成 wem 音频 (可选，留空则用 Wwise 从视频音轨转换)";
@@ -183,10 +250,48 @@ namespace Hd2IntroModder
             lblHint.ForeColor = SystemColors.GrayText;
             Controls.Add(lblHint);
 
+            lblCacheL1 = new Label();
+            lblCacheL1.Location = new Point(14, 267);
+            lblCacheL1.AutoSize = true;
+            Controls.Add(lblCacheL1);
+
+            lblCacheL2 = new Label();
+            lblCacheL2.Location = new Point(230, 267);
+            lblCacheL2.AutoSize = true;
+            Controls.Add(lblCacheL2);
+
+            btnDeployment = new Button();
+            btnDeployment.Text = "部署检查 / Deployment";
+            btnDeployment.Location = new Point(642, 262);
+            btnDeployment.Size = new Size(204, 28);
+            btnDeployment.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            btnDeployment.Click += delegate
+            {
+                using (var dialog = new DeploymentForm(Path.Combine(rootDir, "tools", "check-deployment.ps1")))
+                    dialog.ShowDialog(this);
+            };
+            Controls.Add(btnDeployment);
+            ApplyCacheEvent("L1", "尚无记录");
+            ApplyCacheEvent("L2", "尚无记录");
+
+            lblCacheUsage = new Label();
+            lblCacheUsage.Text = "缓存占用：待查询";
+            lblCacheUsage.Location = new Point(14, 292);
+            lblCacheUsage.AutoSize = true;
+            Controls.Add(lblCacheUsage);
+
+            btnCache = new Button();
+            btnCache.Text = "管理缓存…";
+            btnCache.Location = new Point(722, 292);
+            btnCache.Size = new Size(124, 28);
+            btnCache.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            btnCache.Click += delegate { OpenCache(); };
+            Controls.Add(btnCache);
+
             // ---------- log ----------
             txtLog = new RichTextBox();
-            txtLog.Location = new Point(14, 264);
-            txtLog.Size = new Size(832, 360);
+            txtLog.Location = new Point(14, 322);
+            txtLog.Size = new Size(832, 302);
             txtLog.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             txtLog.ReadOnly = true;
             txtLog.BackColor = Color.FromArgb(20, 20, 20);
@@ -200,7 +305,9 @@ namespace Hd2IntroModder
             DragEnter += OnDragEnter;
             DragDrop += OnDragDrop;
             FormClosing += OnFormClosing;
+            Shown += delegate { RefreshCacheUsage(); };
 
+            DpiLayout.Apply(this);
             LocateScript();
         }
 
@@ -251,11 +358,15 @@ namespace Hd2IntroModder
                 lblHint.Text = "请把本 EXE 放在 hd2-intro-modder 项目目录（与 build-mod.ps1 同级）后重新运行。";
                 btnStart.Enabled = false;
                 btnDeps.Enabled = false;
+                chkForceRebuild.Enabled = false;
+                btnCache.Enabled = false;
+                btnDeployment.Enabled = false;
                 AppendLog("[ERROR] build-mod.ps1 not found next to the EXE.");
                 AppendLog("        exe dir: " + exeDir);
             }
             else
             {
+                cacheScriptPath = Path.Combine(rootDir, "tools", "cache-control.ps1");
                 AppendLog("hd2-intro-modder GUI");
                 AppendLog("  脚本: " + scriptPath);
                 AppendLog("  输出目录: " + Path.Combine(rootDir, "output"));
@@ -297,10 +408,14 @@ namespace Hd2IntroModder
                         {
                             btnDeps.Text = "依赖检查 (" + missing + " 项缺失)";
                             btnDeps.ForeColor = Color.Firebrick;
-                            lblStatus.Text = "缺少 " + missing + " 项依赖";
-                            lblHint.Text = missingAuto > 0
-                                ? "有 " + missingAuto + " 项可以由本程序代为下载：请点「依赖检查」。"
-                                : "请点「依赖检查」查看缺什么以及在哪里获取。";
+                            if (proc == null && (lblStatus.Text == "就绪" ||
+                                lblStatus.Text.StartsWith("缺少 ", StringComparison.Ordinal)))
+                            {
+                                lblStatus.Text = "缺少 " + missing + " 项依赖";
+                                lblHint.Text = missingAuto > 0
+                                    ? "有 " + missingAuto + " 项可以由本程序代为下载：请点「依赖检查」。"
+                                    : "请点「依赖检查」查看缺什么以及在哪里获取。";
+                            }
                         }
                     }));
                 }
@@ -388,13 +503,14 @@ namespace Hd2IntroModder
             a.Append("\"");
             if (numPatch.Value > 0) a.Append(" -Num " + ((int)numPatch.Value).ToString(CultureInfo.InvariantCulture));
             if (chkZip.Checked) a.Append(" -Zip");
+            if (chkForceRebuild.Checked) a.Append(" -ForceRebuild");
             if (wem != "") a.Append(" -Wem \"" + wem + "\"");
             return a.ToString();
         }
 
         private void StartBuild()
         {
-            if (proc != null && !proc.HasExited) return;
+            if (proc != null || cacheBusy) return;
 
             string video, wem;
             string problem = ValidateInputs(out video, out wem);
@@ -405,49 +521,56 @@ namespace Hd2IntroModder
             }
 
             string arguments = BuildArguments(video, wem);
-            ProcessStartInfo psi = new ProcessStartInfo("powershell.exe", arguments);
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.RedirectStandardInput = true;
-            psi.RedirectStandardOutput = true;
-            psi.RedirectStandardError = true;
-            Encoding enc = ConsoleEncoding();
-            psi.StandardOutputEncoding = enc;
-            psi.StandardErrorEncoding = enc;
-
+            ApplyCacheEvent("L1", "等待");
+            ApplyCacheEvent("L2", "等待");
+            skippedVideoCheck = false;
             txtLog.Clear();
             AppendLog("$ powershell.exe " + arguments);
             AppendLog("");
 
+            Process child = new Process();
+            bool started = false;
             try
             {
-                proc = new Process();
-                proc.StartInfo = psi;
-                proc.EnableRaisingEvents = true;
-                proc.OutputDataReceived += OnProcessOutput;
-                proc.ErrorDataReceived += OnProcessOutput;
-                proc.Exited += delegate(object s, EventArgs e)
-                {
-                    int code = -1;
-                    try { code = proc.ExitCode; } catch { }
-                    BeginInvoke(new Action<int>(BuildFinished), code);
-                };
-                proc.Start();
+                child.StartInfo = CacheControl.PowerShellStartInfo(arguments);
+                child.OutputDataReceived += OnProcessOutput;
+                child.ErrorDataReceived += OnProcessOutput;
+                if (!child.Start()) throw new InvalidOperationException("PowerShell 未启动。");
+                started = true;
+                proc = child;
+                chkForceRebuild.Checked = false;
                 // Read-Host in build-mod.ps1 must not block: give it EOF immediately.
-                try { proc.StandardInput.Close(); } catch { }
-                proc.BeginOutputReadLine();
-                proc.BeginErrorReadLine();
+                child.StandardInput.Close();
+                child.BeginOutputReadLine();
+                child.BeginErrorReadLine();
 
-                btnStart.Enabled = false;
+                UpdateCacheControls();
                 btnStart.Text = "生成中...";
                 lblStatus.Text = "运行中";
-                lblHint.Text = "radvideo64 会弹出自己的编码窗口，编码完成后脚本会自动关闭它。请勿手动关闭该窗口。";
+                lblHint.Text = "正在处理视频，编码完成后会自动校验并打包。";
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                {
+                    int code = -1;
+                    try
+                    {
+                        // WaitForExit also drains redirected lines before the final status.
+                        child.WaitForExit();
+                        code = child.ExitCode;
+                    }
+                    catch (InvalidOperationException) { }
+                    try { BeginInvoke(new Action<int>(BuildFinished), code); }
+                    catch (InvalidOperationException) { child.Dispose(); }
+                });
             }
             catch (Exception ex)
             {
+                if (started) { try { if (!child.HasExited) child.Kill(); } catch { } }
+                child.Dispose();
+                proc = null;
                 AppendLog("[ERROR] 无法启动 PowerShell: " + ex.Message);
                 lblStatus.Text = "启动失败";
-                btnStart.Enabled = true;
+                FinishCacheStatuses();
+                UpdateCacheControls();
                 btnStart.Text = "开始生成";
             }
         }
@@ -455,14 +578,30 @@ namespace Hd2IntroModder
         /// <summary>Streams one line of the child process output into the log pane.</summary>
         private void OnProcessOutput(object sender, DataReceivedEventArgs e)
         {
-            if (e.Data != null) AppendLog(e.Data);
+            if (e.Data == null) return;
+            if (e.Data.TrimStart().StartsWith("[SKIP] no bink2w64.dll", StringComparison.Ordinal))
+                skippedVideoCheck = true;
+            string stage, status;
+            if (TryParseCacheEvent(e.Data, out stage, out status))
+            {
+                try { BeginInvoke(new Action<string, string>(ApplyCacheEvent), stage, status); }
+                catch (InvalidOperationException) { }
+            }
+            AppendLog(e.Data);
         }
 
         private void BuildFinished(int exitCode)
         {
-            btnStart.Enabled = true;
+            if (proc != null) proc.Dispose();
+            proc = null;
             btnStart.Text = "开始生成";
-            if (exitCode == 0)
+            FinishCacheStatuses();
+            if (exitCode == 0 && skippedVideoCheck)
+            {
+                lblStatus.Text = "已生成，未验证视频";
+                lblHint.Text = "未找到游戏的 bink2w64.dll，跳过了全帧校验。请检查游戏路径后重新生成。";
+            }
+            else if (exitCode == 0)
             {
                 lblStatus.Text = "完成 (exit 0)";
                 lblHint.Text = "产物在 output\\ 下的以视频名命名的子目录里，可直接复制进游戏的 'Helldivers 2\\data\\'。";
@@ -471,6 +610,94 @@ namespace Hd2IntroModder
             {
                 lblStatus.Text = "失败 (exit " + exitCode + ")";
                 lblHint.Text = "脚本拒绝输出不可用的成品。看上面的日志：若提示缺少依赖，请点「依赖检查」。";
+            }
+            RefreshCacheUsage();
+        }
+
+        internal static bool TryParseCacheEvent(string line, out string stage, out string status)
+        {
+            stage = status = null;
+            if (line == null || !line.StartsWith("HD2_CACHE|", StringComparison.Ordinal)) return false;
+            string[] fields = line.Split('|');
+            if (fields.Length != 3 || (fields[1] != "L1" && fields[1] != "L2")) return false;
+            switch (fields[2])
+            {
+                case "HIT": case "MISS": case "SKIP": case "FORCE": case "OFF": case "REJECT":
+                    stage = fields[1];
+                    status = fields[2];
+                    return true;
+                default: return false;
+            }
+        }
+
+        private void ApplyCacheEvent(string stage, string status)
+        {
+            switch (status)
+            {
+                case "HIT": status = "命中"; break;
+                case "MISS": status = "未命中"; break;
+                case "SKIP": status = "跳过"; break;
+                case "FORCE": status = "强制重编"; break;
+                case "OFF": status = "关闭"; break;
+                case "REJECT": status = "已拒绝复用"; break;
+            }
+            if (stage == "L1") lblCacheL1.Text = "FFmpeg 缓存：" + status;
+            else if (stage == "L2") lblCacheL2.Text = "BK2 缓存：" + status;
+        }
+
+        private void FinishCacheStatuses()
+        {
+            if (lblCacheL1.Text.EndsWith("等待", StringComparison.Ordinal)) ApplyCacheEvent("L1", "未运行");
+            if (lblCacheL2.Text.EndsWith("等待", StringComparison.Ordinal)) ApplyCacheEvent("L2", "未运行");
+        }
+
+        private void UpdateCacheControls()
+        {
+            bool idle = proc == null && !cacheBusy;
+            btnStart.Enabled = idle && scriptPath.Length != 0;
+            chkForceRebuild.Enabled = btnStart.Enabled;
+            btnCache.Enabled = idle && cacheScriptPath.Length != 0 && File.Exists(cacheScriptPath);
+            btnDeployment.Enabled = idle && rootDir.Length != 0;
+        }
+
+        private void RefreshCacheUsage()
+        {
+            if (cacheBusy || proc != null) return;
+            if (!File.Exists(cacheScriptPath))
+            {
+                lblCacheUsage.Text = "缓存占用：管理脚本不可用";
+                UpdateCacheControls();
+                return;
+            }
+            cacheBusy = true;
+            lblCacheUsage.Text = "缓存占用：正在查询…";
+            UpdateCacheControls();
+            CacheControl.RunAsync(this, cacheScriptPath, "Stats", delegate(CacheStats stats, string error)
+            {
+                cacheBusy = false;
+                lblCacheUsage.Text = stats == null ? "缓存占用：查询失败" : "缓存占用：" +
+                    CacheStats.FormatBytes((decimal)stats.FfmpegBytes + stats.Bk2Bytes) +
+                    " / " + (stats.LimitGiB == 0 ? "不限" : stats.LimitGiB + " GiB");
+                if (stats != null && stats.SkippedCount != 0)
+                    lblCacheUsage.Text += "（跳过 " + stats.SkippedCount + " 项）";
+                if (error != null) AppendLog("[缓存] " + error);
+                UpdateCacheControls();
+            });
+        }
+
+        private void OpenCache()
+        {
+            if (cacheBusy || proc != null || !File.Exists(cacheScriptPath)) return;
+            cacheBusy = true;
+            UpdateCacheControls();
+            try
+            {
+                using (CacheForm form = new CacheForm(cacheScriptPath)) form.ShowDialog(this);
+            }
+            finally
+            {
+                cacheBusy = false;
+                RefreshCacheUsage();
             }
         }
 
@@ -489,6 +716,578 @@ namespace Hd2IntroModder
             txtLog.AppendText(line + "\r\n");
             txtLog.SelectionStart = txtLog.TextLength;
             txtLog.ScrollToCaret();
+        }
+    }
+
+    // The checker owns discovery and all deployment logic. A completed check
+    // can still report conflicts, or a manager state that could not be read.
+    internal sealed class DeploymentForm : Form
+    {
+        private readonly string script;
+        private readonly TextBox game = new TextBox();
+        private readonly Button browse = new Button();
+        private readonly Button check = new Button();
+        private readonly Label counts = new Label();
+        private readonly Label status = new Label();
+        private readonly TextBox report = new TextBox();
+        private readonly Button subtitles = new Button();
+        private bool busy;
+
+        public DeploymentForm(string scriptPath)
+        {
+            script = scriptPath;
+            Text = "部署检查 / Deployment check";
+            ClientSize = new Size(800, 475);
+            MinimumSize = Size;
+            StartPosition = FormStartPosition.CenterParent;
+            Font = SystemFonts.MessageBoxFont;
+            ShowInTaskbar = false;
+            Controls.Add(new Label { AutoSize = true, Location = new Point(14, 14),
+                Text = "只读，不会更改游戏文件或管理器设置。 / Read only. No changes to game files or manager settings." });
+            Controls.Add(new Label { AutoSize = true, Location = new Point(14, 43),
+                Text = "游戏根目录（留空自动查找） / Game folder (leave blank to auto-detect)" });
+            game.SetBounds(14, 67, 486, 24);
+            game.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            game.AccessibleName = "游戏根目录 / Game folder";
+            game.TextChanged += delegate { counts.Text = status.Text = report.Text = ""; };
+            browse.SetBounds(510, 63, 132, 30);
+            browse.Text = "浏览 / Browse…";
+            browse.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            browse.Click += delegate
+            {
+                using (var folder = new FolderBrowserDialog())
+                {
+                    folder.Description = "选择 Helldivers 2 游戏根目录 / Select the Helldivers 2 game folder";
+                    folder.ShowNewFolderButton = false;
+                    if (folder.ShowDialog(this) == DialogResult.OK)
+                    {
+                        game.Text = folder.SelectedPath;
+                        CheckNow();
+                    }
+                }
+            };
+            check.SetBounds(650, 63, 136, 30);
+            check.Text = "检查 / Check";
+            check.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            check.Click += delegate { CheckNow(); };
+            AcceptButton = check;
+            counts.AutoSize = status.AutoSize = true;
+            counts.Location = new Point(14, 108);
+            status.Location = new Point(14, 134);
+            Controls.Add(new Label { AutoSize = true, Location = new Point(14, 163),
+                Text = "管理器勾选与实际部署可能不同。下方为英文详情。 / Checked entries may differ from files on disk." });
+            report.SetBounds(14, 187, 772, 234);
+            report.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom;
+            report.Multiline = report.ReadOnly = true;
+            report.ScrollBars = ScrollBars.Vertical;
+            report.BackColor = SystemColors.Window;
+            report.AccessibleName = "检查详情 / Check details";
+            subtitles.Text = "实验性字幕补丁… / Experimental subtitle patch…";
+            subtitles.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
+            subtitles.SetBounds(14, 432, 395, 30);
+            subtitles.Click += delegate
+            {
+                using (var dialog = new SubtitleForm(Path.GetDirectoryName(script), game.Text.Trim()))
+                    dialog.ShowDialog(this);
+            };
+            var close = new Button { Text = "关闭 / Close", DialogResult = DialogResult.Cancel,
+                Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
+            close.SetBounds(650, 432, 136, 30);
+            CancelButton = close;
+            Controls.AddRange(new Control[] { game, browse, check, counts, status, report, subtitles, close });
+            DpiLayout.Apply(this);
+            Shown += delegate { CheckNow(); };
+        }
+
+        private void CheckNow()
+        {
+            if (busy) return;
+            busy = true;
+            check.Enabled = game.Enabled = browse.Enabled = subtitles.Enabled = false;
+            counts.Text = report.Text = "";
+            status.ForeColor = SystemColors.ControlText;
+            status.Text = "正在检查… / Checking…";
+            string folder = game.Text.Trim();
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                int code = -1;
+                string output;
+                try { output = RunChecker(folder, out code); }
+                catch (Exception ex) { output = ex.Message; }
+                try { BeginInvoke(new Action<int, string>(ShowResult), code, output); }
+                catch (InvalidOperationException) { } // The read-only dialog was closed.
+            });
+        }
+
+        internal static string GameRoot(string folder)
+        {
+            if (!System.Text.RegularExpressions.Regex.IsMatch(folder, @"\A[A-Za-z]:[\\/]") ||
+                folder.IndexOf('"') >= 0 || !Directory.Exists(folder))
+                throw new ArgumentException("请选择现有的游戏根目录。 / Select an existing game folder.");
+            string path = Path.GetFullPath(folder).TrimEnd('\\');
+            // Keep a drive root absolute without a trailing slash before the closing quote.
+            return path.Length == 2 ? path + @"\." : path;
+        }
+
+        private string RunChecker(string folder, out int code)
+        {
+            code = -1;
+            if (!File.Exists(script)) return "缺少检查脚本 / Missing script: " + script;
+            string args = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script + "\"";
+            if (folder.Length != 0) args += " -GameDir \"" + GameRoot(folder) + "\"";
+            var start = CacheControl.PowerShellStartInfo(args);
+            start.FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+            // The deployment report explicitly writes UTF-8, including HD2MM titles.
+            start.StandardOutputEncoding = Encoding.UTF8;
+            return RunCaptured(start, out code);
+        }
+
+        internal static string RunCaptured(ProcessStartInfo start, out int code)
+        {
+            using (var child = new Process { StartInfo = start })
+            {
+                var errors = new StringBuilder();
+                child.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                {
+                    if (e.Data != null) errors.AppendLine(e.Data);
+                };
+                child.Start();
+                child.StandardInput.Close();
+                child.BeginErrorReadLine();
+                string output = child.StandardOutput.ReadToEnd();
+                child.WaitForExit();
+                code = child.ExitCode;
+                if (errors.Length > 0) output += Environment.NewLine + errors;
+                return output;
+            }
+        }
+
+        private void ShowResult(int code, string output)
+        {
+            busy = false;
+            check.Enabled = game.Enabled = browse.Enabled = subtitles.Enabled = true;
+            string[] lines = output.Split(new char[] { '\n' }, 2);
+            var summary = System.Text.RegularExpressions.Regex.Match(lines[0].TrimEnd('\r'),
+                @"\AHD2_DEPLOYMENT\|checked=([0-9]+|unknown)\|deployed=([0-9]+)\|conflict=([01])\|unknown=([01])\z");
+            if (code != 0 || !summary.Success)
+            {
+                counts.Text = "";
+                status.ForeColor = Color.Firebrick;
+                status.Text = "无法完成检查 / Check unavailable";
+                report.Text = output.Trim();
+                return;
+            }
+            string selected = summary.Groups[1].Value;
+            bool conflict = summary.Groups[3].Value == "1";
+            bool unknown = summary.Groups[4].Value == "1" || selected == "unknown";
+            counts.Text = "已勾选开场 / Checked: " + (selected == "unknown" ? "未知 / unknown" : selected)
+                + "       已部署完整补丁对 / Deployed pairs: " + summary.Groups[2].Value;
+            status.ForeColor = conflict ? Color.Firebrick : unknown ? Color.DarkGoldenrod : SystemColors.ControlText;
+            status.Text = conflict ? "发现冲突 / Conflict detected" :
+                unknown ? "无法确认冲突 / Conflict status unknown" : "未发现冲突 / No conflict detected";
+            if (conflict && unknown) status.Text += "    部分信息未知 / Incomplete data";
+            report.Text = lines.Length == 2 ? lines[1].Trim() : "";
+        }
+    }
+
+    // Kept separate from both the read-only inspection and normal video builds.
+    internal sealed class SubtitleForm : Form
+    {
+        private sealed class SubtitleLanguage
+        {
+            internal readonly string Code;
+            private readonly string label;
+
+            internal SubtitleLanguage(string code, string name)
+            {
+                Code = code;
+                label = name + " (" + code + ")";
+            }
+
+            public override string ToString() { return label; }
+        }
+
+        private const string PatchName = "9ba626afa44a3aa3.patch_1";
+        private readonly string tools;
+        private readonly TextBox game = new TextBox();
+        private readonly ComboBox language = new ComboBox();
+        private readonly Button browse = new Button();
+        private readonly Button generate = new Button();
+        private readonly TextBox result = new TextBox();
+        private bool busy;
+
+        public SubtitleForm(string toolsDir, string selectedGame)
+        {
+            tools = toolsDir;
+            Text = "实验性征兵字幕补丁 / Experimental intro subtitle patch";
+            ClientSize = new Size(794, 420);
+            MinimumSize = Size;
+            Font = SystemFonts.MessageBoxFont;
+            StartPosition = FormStartPosition.CenterParent;
+            ShowInTaskbar = false;
+            var warning = new Label { AutoSize = true, Location = new Point(14, 14),
+                Text = "仅隐藏所选语言的开场征兵字幕。工具只生成文件，不安装，也不修改游戏目录。\r\n" +
+                       "Hides recruitment subtitles in one language. Generates a file only, without installing it.\r\n" +
+                       "独立 .patch_1 仅适用于开场 .patch_0 旁。先备份其他文本模组，同一语言表的修改会冲突。\r\n" +
+                       "Use .patch_1 only beside the intro .patch_0. Back up text mods first. Edits to the same table conflict." };
+            var gameLabel = new Label { AutoSize = true, Location = new Point(14, 116),
+                Text = "游戏根目录（必填） / Game folder (required)" };
+            game.Text = selectedGame;
+            game.SetBounds(14, 143, 620, 25);
+            game.AccessibleName = gameLabel.Text;
+            game.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            browse.SetBounds(644, 139, 136, 30);
+            browse.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            browse.Text = "浏览 / Browse…";
+            browse.Click += delegate
+            {
+                using (var picker = new FolderBrowserDialog())
+                {
+                    picker.Description = "选择 Helldivers 2 游戏根目录 / Select the Helldivers 2 game folder";
+                    picker.ShowNewFolderButton = false;
+                    if (picker.ShowDialog(this) == DialogResult.OK) game.Text = picker.SelectedPath;
+                }
+            };
+            var languageLabel = new Label { AutoSize = true, Location = new Point(14, 186),
+                Text = "游戏字幕语言 / Subtitle language" };
+            language.AccessibleName = languageLabel.Text;
+            language.DropDownStyle = ComboBoxStyle.DropDownList;
+            language.Items.AddRange(new SubtitleLanguage[] {
+                new SubtitleLanguage("zh-CN", "简体中文 / Simplified Chinese"),
+                new SubtitleLanguage("en-US", "美式英语 / US English"),
+                new SubtitleLanguage("zh-TW", "繁体中文 / Traditional Chinese"),
+                new SubtitleLanguage("en-GB", "英式英语 / UK English"),
+                new SubtitleLanguage("fr-FR", "法语 / French"),
+                new SubtitleLanguage("it-IT", "意大利语 / Italian"),
+                new SubtitleLanguage("de-DE", "德语 / German"),
+                new SubtitleLanguage("es-ES", "西班牙语（西班牙） / Spanish (Spain)"),
+                new SubtitleLanguage("es-419", "西班牙语（拉美） / Spanish (Latin America)"),
+                new SubtitleLanguage("pt-PT", "葡萄牙语（葡萄牙） / Portuguese (Portugal)"),
+                new SubtitleLanguage("pt-BR", "葡萄牙语（巴西） / Portuguese (Brazil)"),
+                new SubtitleLanguage("ja-JP", "日语 / Japanese"),
+                new SubtitleLanguage("ko-KR", "韩语 / Korean"),
+                new SubtitleLanguage("pl-PL", "波兰语 / Polish"),
+                new SubtitleLanguage("ru-RU", "俄语 / Russian")
+            });
+            language.SetBounds(14, 211, 475, 28);
+            language.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            generate.Text = "生成独立文件 / Generate patch";
+            generate.SetBounds(505, 207, 275, 32);
+            generate.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            generate.Click += delegate { Generate(); };
+            result.ReadOnly = result.Multiline = true;
+            result.BackColor = SystemColors.Window;
+            result.ScrollBars = ScrollBars.Vertical;
+            result.AccessibleName = "生成结果 / Result";
+            result.SetBounds(14, 254, 766, 108);
+            result.Anchor = AnchorStyles.Left | AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Right;
+            var close = new Button { Text = "关闭 / Close", DialogResult = DialogResult.Cancel,
+                Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
+            close.SetBounds(644, 376, 136, 30);
+            CancelButton = close;
+            Controls.AddRange(new Control[] { warning, gameLabel, game, browse, languageLabel, language, generate, result, close });
+            game.TextChanged += delegate { result.Clear(); UpdateActions(); };
+            language.SelectedIndexChanged += delegate { result.Clear(); UpdateActions(); };
+            FormClosing += delegate(object sender, FormClosingEventArgs e) { if (busy) e.Cancel = true; };
+            UpdateActions();
+            DpiLayout.Apply(this);
+        }
+
+        private void UpdateActions()
+        {
+            game.Enabled = language.Enabled = browse.Enabled = ((Button)CancelButton).Enabled = !busy;
+            generate.Enabled = !busy && game.Text.Trim().Length != 0 && language.SelectedIndex >= 0;
+        }
+
+        private void Generate()
+        {
+            if (!generate.Enabled || busy) return;
+            string folder = game.Text.Trim();
+            string locale = ((SubtitleLanguage)language.SelectedItem).Code;
+            busy = true;
+            UpdateActions();
+            result.Text = "读取原版语言表并生成补丁… / Reading the original text bank…";
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                string message;
+                try
+                {
+                    string path = GenerateFile(DeploymentForm.GameRoot(folder), locale);
+                    message = "已生成，未安装。 / Generated, not installed.\r\n" + path;
+                }
+                catch (Exception ex) { message = "生成失败 / Generation failed\r\n" + ex.Message; }
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        result.Text = message;
+                        busy = false;
+                        UpdateActions();
+                    }));
+                }
+                catch (InvalidOperationException) { }
+            });
+        }
+
+        private string GenerateFile(string folder, string locale)
+        {
+            string script = Path.Combine(tools, "intro-subtitles.py");
+            if (!File.Exists(script)) throw new FileNotFoundException("缺少脚本 / Missing script: " + script);
+            string output = Path.Combine(Path.GetDirectoryName(tools), "output");
+            if (output.StartsWith(folder + "\\", StringComparison.OrdinalIgnoreCase) ||
+                output.Equals(folder, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("请将工具移出游戏目录。 / Move the tool outside the game folder.");
+            for (var d = new DirectoryInfo(output); d != null; d = d.Parent)
+                if (d.Exists && (d.Attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("输出路径包含目录链接。 / Linked output folder is not supported.");
+            string target = Path.Combine(output, "intro-subtitles-" + locale + "-" + Guid.NewGuid().ToString("N"));
+            List<DepInfo> deps = DepsForm.QueryDeps(Path.Combine(tools, "deps.ps1"));
+            DepInfo python = deps == null ? null : deps.Find(delegate(DepInfo d) { return d.Id == "python" && d.Installed; });
+            if (python == null || !File.Exists(python.Path))
+                throw new IOException("未找到 Python 3.8+，请打开依赖检查。 / Python 3.8+ unavailable. Check dependencies.");
+            string args = "-B \"" + script + "\" --game-dir \"" + folder + "\" --language " + locale + " --out-dir \"" + target + "\"";
+            var start = new ProcessStartInfo(python.Path, args) {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
+                RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
+            };
+            start.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+            int code;
+            string response = DeploymentForm.RunCaptured(start, out code).Trim();
+            string path = Path.Combine(target, PatchName);
+            if (code != 0 || response != "HD2_INTRO_SUBTITLES|OK|" + locale + "|" + PatchName ||
+                !File.Exists(path) || new FileInfo(path).Length == 0)
+                throw new IOException("无法确认补丁 / Patch not confirmed (exit " + code + ")\r\n" + response);
+            return path;
+        }
+    }
+
+    internal sealed class CacheStats
+    {
+        internal long FfmpegCount, FfmpegBytes, Bk2Count, Bk2Bytes, LimitGiB, RemovedCount, RemovedBytes, SkippedCount;
+
+        internal static bool TryParse(string line, out CacheStats stats)
+        {
+            stats = null;
+            if (line == null) return false;
+            string[] fields = line.TrimEnd('\r', '\n').Split('|');
+            if (fields.Length != 9 || fields[0] != "HD2_CACHE_STATS") return false;
+            long[] values = new long[8];
+            for (int i = 0; i < values.Length; i++)
+            {
+                string field = fields[i + 1];
+                foreach (char digit in field)
+                    if (digit < '0' || digit > '9') return false;
+                if (!long.TryParse(field, NumberStyles.None, CultureInfo.InvariantCulture, out values[i]))
+                    return false;
+            }
+            if (values[4] > 1024) return false;
+            stats = new CacheStats
+            {
+                FfmpegCount = values[0], FfmpegBytes = values[1], Bk2Count = values[2], Bk2Bytes = values[3],
+                LimitGiB = values[4], RemovedCount = values[5], RemovedBytes = values[6], SkippedCount = values[7]
+            };
+            return true;
+        }
+
+        internal static string FormatBytes(decimal bytes)
+        {
+            string[] units = { "B", "KiB", "MiB", "GiB", "TiB" };
+            int i = 0;
+            while (bytes >= 1024 && i < units.Length - 1)
+            {
+                bytes /= 1024;
+                i++;
+            }
+            return bytes.ToString(i == 0 ? "0" : "0.##", CultureInfo.CurrentCulture) + " " + units[i];
+        }
+    }
+
+    internal static class CacheControl
+    {
+        internal static ProcessStartInfo PowerShellStartInfo(string arguments)
+        {
+            Encoding encoding = MainForm.ConsoleEncoding();
+            return new ProcessStartInfo("powershell.exe", arguments)
+            {
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = encoding, StandardErrorEncoding = encoding
+            };
+        }
+
+        internal static void RunAsync(Control owner, string path, string command, Action<CacheStats, string> finished)
+        {
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                CacheStats stats = null;
+                string error = null;
+                try
+                {
+                    string arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + path + "\" -Action " + command;
+                    using (Process child = new Process())
+                    {
+                        child.StartInfo = PowerShellStartInfo(arguments);
+                        StringBuilder stderr = new StringBuilder();
+                        child.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                        {
+                            if (e.Data != null) stderr.AppendLine(e.Data);
+                        };
+                        if (!child.Start()) throw new InvalidOperationException("PowerShell 未启动。");
+                        child.StandardInput.Close();
+                        child.BeginErrorReadLine();
+                        string output = child.StandardOutput.ReadToEnd();
+                        child.WaitForExit();
+                        if (child.ExitCode != 0)
+                        {
+                            error = "缓存命令退出码 " + child.ExitCode + "。";
+                            string detail = stderr.ToString().Trim();
+                            if (detail.Length != 0) error += "\r\n" + detail;
+                        }
+                        else if (!CacheStats.TryParse(output, out stats)) error = "缓存命令返回的统计格式无效。";
+                    }
+                }
+                catch (Exception ex) { error = ex.Message; }
+                try { owner.BeginInvoke(new Action(delegate { finished(stats, error); })); }
+                catch (InvalidOperationException) { }
+            });
+        }
+    }
+
+    internal sealed class CacheForm : Form
+    {
+        private readonly string scriptPath;
+        private readonly Label lblFfmpeg;
+        private readonly Label lblBk2;
+        private readonly Label lblResult;
+        private readonly NumericUpDown numLimit;
+        private readonly Button btnRefresh;
+        private readonly Button btnSaveLimit;
+        private readonly Button btnClearFfmpeg;
+        private readonly Button btnClearBk2;
+        private readonly Button btnClearAll;
+        private CacheStats stats;
+        private bool busy;
+
+        internal CacheForm(string cacheScriptPath)
+        {
+            scriptPath = cacheScriptPath;
+            Text = "管理视频缓存";
+            Font = SystemFonts.MessageBoxFont;
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = MinimizeBox = false;
+            ShowInTaskbar = false;
+            ClientSize = new Size(520, 245);
+
+            lblFfmpeg = AddLabel("FFmpeg 缓存：待查询", 14, 17);
+            lblBk2 = AddLabel("BK2 缓存：待查询", 14, 52);
+            btnClearFfmpeg = AddButton("清理 FFmpeg", 392, 11, delegate { Clear("FFmpeg"); });
+            btnClearBk2 = AddButton("清理 BK2", 392, 46, delegate { Clear("BK2"); });
+            AddLabel("总容量上限（GiB，0 为不限）", 14, 98);
+            numLimit = new NumericUpDown();
+            numLimit.Location = new Point(224, 95);
+            numLimit.Width = 76;
+            numLimit.Maximum = 1024;
+            Controls.Add(numLimit);
+            btnSaveLimit = AddButton("保存上限", 392, 90, ApplyLimit);
+            AddLabel("超出上限时，按写入时间优先删除较旧的缓存条目。", 14, 130);
+            lblResult = AddLabel("", 14, 161);
+            btnRefresh = AddButton("刷新", 14, 199, delegate { Run("Stats"); });
+            btnClearAll = AddButton("清理全部", 140, 199, delegate { Clear("All"); });
+            Button close = AddButton("关闭", 392, 199, Close);
+            CancelButton = close;
+            FormClosing += delegate(object sender, FormClosingEventArgs e) { if (busy) e.Cancel = true; };
+            DpiLayout.Apply(this);
+            Shown += delegate { Run("Stats"); };
+            UpdateButtons();
+        }
+
+        private Label AddLabel(string text, int x, int y)
+        {
+            Label label = new Label { Text = text, Location = new Point(x, y), AutoSize = true };
+            Controls.Add(label);
+            return label;
+        }
+
+        private Button AddButton(string text, int x, int y, Action clicked)
+        {
+            Button button = new Button { Text = text, Location = new Point(x, y), Size = new Size(114, 30) };
+            button.Click += delegate { clicked(); };
+            Controls.Add(button);
+            return button;
+        }
+
+        private void UpdateButtons()
+        {
+            bool ready = !busy && stats != null;
+            btnRefresh.Enabled = !busy;
+            btnSaveLimit.Enabled = numLimit.Enabled = ready;
+            btnClearFfmpeg.Enabled = ready && stats.FfmpegCount != 0;
+            btnClearBk2.Enabled = ready && stats.Bk2Count != 0;
+            btnClearAll.Enabled = btnClearFfmpeg.Enabled || btnClearBk2.Enabled;
+        }
+
+        private static string Describe(decimal count, decimal bytes)
+        {
+            return count + " 项，" + CacheStats.FormatBytes(bytes);
+        }
+
+        private void Clear(string stage)
+        {
+            if (busy || stats == null) return;
+            decimal count = 0, bytes = 0;
+            if (stage != "BK2") { count += stats.FfmpegCount; bytes += stats.FfmpegBytes; }
+            if (stage != "FFmpeg") { count += stats.Bk2Count; bytes += stats.Bk2Bytes; }
+            string scope = stage == "All" ? "全部视频缓存" : stage + " 缓存";
+            if (Confirm("清理" + scope + "？当前统计为 " + Describe(count, bytes) + "。"))
+                Run("Clear -Stage " + stage);
+        }
+
+        private void ApplyLimit()
+        {
+            if (busy || stats == null || numLimit.Value == stats.LimitGiB) return;
+            int limit = (int)numLimit.Value;
+            if (limit > 0 && (stats.LimitGiB == 0 || limit < stats.LimitGiB) &&
+                !Confirm("将总容量上限设为 " + limit + " GiB？当前占用 " +
+                    CacheStats.FormatBytes((decimal)stats.FfmpegBytes + stats.Bk2Bytes) +
+                    "。超出上限时会按写入时间优先删除较旧条目。")) return;
+            Run("SetLimit -LimitGiB " + limit.ToString(CultureInfo.InvariantCulture));
+        }
+
+        private bool Confirm(string message)
+        {
+            return MessageBox.Show(this, message, "确认缓存操作", MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+        }
+
+        private void Run(string command)
+        {
+            if (busy) return;
+            busy = true;
+            lblResult.Text = "正在处理缓存…";
+            UpdateButtons();
+            CacheControl.RunAsync(this, scriptPath, command, delegate(CacheStats result, string error)
+            {
+                busy = false;
+                stats = result;
+                UpdateButtons();
+                if (result == null)
+                {
+                    lblFfmpeg.Text = "FFmpeg 缓存：未知";
+                    lblBk2.Text = "BK2 缓存：未知";
+                    lblResult.Text = "操作失败，请刷新确认当前状态。";
+                    MessageBox.Show(this, error ?? lblResult.Text, "缓存操作失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                lblFfmpeg.Text = "FFmpeg 缓存：" + Describe(result.FfmpegCount, result.FfmpegBytes);
+                lblBk2.Text = "BK2 缓存：" + Describe(result.Bk2Count, result.Bk2Bytes);
+                numLimit.Value = result.LimitGiB;
+                lblResult.Text = command == "Stats" ? "统计已刷新。" :
+                    (command.StartsWith("SetLimit ", StringComparison.Ordinal) ? "容量上限已保存。" : "") +
+                    "已删除 " + Describe(result.RemovedCount, result.RemovedBytes) + "。";
+                if (result.SkippedCount != 0) lblResult.Text += "跳过 " + result.SkippedCount + " 项。";
+            });
         }
     }
 
@@ -669,6 +1468,7 @@ namespace Hd2IntroModder
             Controls.Add(txtLog);
 
             FormClosing += OnFormClosing;
+            DpiLayout.Apply(this);
             Resize += delegate { ReflowDetail(); };
             Load += delegate { RunCheck(); };
         }
@@ -698,7 +1498,7 @@ namespace Hd2IntroModder
             if (want != lblDetail.Height) lblDetail.Height = want;
 
             int logTop = lblDetail.Bottom + 8;
-            int logHeight = ClientSize.Height - logTop - 14;
+            int logHeight = Math.Max(ClientSize.Height, AutoScrollMinSize.Height) - logTop - 14;
             if (logHeight < 70) logHeight = 70;
             txtLog.Location = new Point(txtLog.Left, logTop);
             txtLog.Size = new Size(txtLog.Width, logHeight);
@@ -852,7 +1652,7 @@ namespace Hd2IntroModder
             switch (id)
             {
                 case "radvideo64": return "RAD Video Tools（编码器）";
-                case "python": return "Python 3（打包）";
+                case "python": return "Python 3.8+（打包）";
                 case "ffmpeg": return "ffmpeg + ffprobe（分辨率）";
                 case "wwise": return "Wwise（音频转 wem）";
                 case "binkdll": return "bink2w64.dll（游戏自带）";
@@ -865,10 +1665,10 @@ namespace Hd2IntroModder
             switch (id)
             {
                 case "radvideo64": return "必需：把视频压成游戏能读的 Bink 格式（bink2c）。缺少则无法生成。";
-                case "python": return "必需：打包 patch 容器。免安装版即可，本项目脚本只用标准库。";
-                case "ffmpeg": return "必需：低于 720p 要重压（否则游戏内花屏）、超过 1440p/60fps 要降级（否则编码时间过长）。";
+                case "python": return "必需：使用 Python 3.8+ 打包 patch 容器。免安装版即可，本项目脚本只用标准库。";
+                case "ffmpeg": return "必需，用于读取视频信息、调整画面比例和帧率，并从源文件提取音轨。";
                 case "wwise": return "必需：把视频音轨转成游戏读取的 .wem。若你已有现成 wem，可用「现成 wem」栏跳过。";
-                case "binkdll": return "必需：从 .bk2 提取 BINK 音轨；缺失时最终的全帧解码校验会被跳过。";
+                case "binkdll": return "用于打包前逐帧解码视频。自备 WEM 时若缺少此文件，会明确提示已跳过校验。";
             }
             return "";
         }

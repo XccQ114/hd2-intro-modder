@@ -1,0 +1,126 @@
+# Windows PowerShell 5.1, STA. No Show/Load/Shown, external scripts or display changes.
+param([string]$Exe = (Join-Path $PSScriptRoot '..\hd2-intro-modder.exe'))
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+if (!('DpiTestThread' -as [type])) {
+    Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class DpiTestThread {
+    [DllImport("user32.dll")]
+    public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+}
+'@
+}
+$assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Exe).Path))
+$fit = $assembly.GetType('Hd2IntroModder.DpiLayout',$true).GetMethod('Fit',[Reflection.BindingFlags]'Static,NonPublic')
+$cases = @(
+    @{Name='MainForm';       Args=@();            Width=860; Height=640}
+    @{Name='CacheForm';      Args=@('fake');      Width=520; Height=245}
+    @{Name='DeploymentForm'; Args=@('fake');      Width=800; Height=475}
+    @{Name='SubtitleForm';   Args=@('fake','');   Width=794; Height=420}
+    @{Name='DepsForm';       Args=@('fake','');   Width=880; Height=640}
+)
+function Assert-Layout($Condition, $Message) {
+    if (!$Condition) { throw "$mode $($case.Name) $Message" }
+}
+
+function Test-Layout($case, $scale, $area) {
+    $type = $assembly.GetType("Hd2IntroModder.$($case.Name)",$true)
+    $form = [Activator]::CreateInstance($type,[Reflection.BindingFlags]'Instance,Public,NonPublic',$null,[object[]]$case.Args,$null)
+    $fonts = @()
+    try {
+        if ($area) {
+            # Construct in a 96-DPI thread. Model the larger system font before
+            # exercising exactly the same geometry code as the EXE.
+            Assert-Layout ($form.ClientSize.Width -eq $case.Width) 'expected 96 DPI baseline'
+            foreach ($element in @($form.Controls) + @($form)) {
+                $font = $element.Font
+                if ($element -ne $form -and $font.Equals($form.Font)) { continue }
+                $newFont = [Drawing.Font]::new($font.FontFamily,($font.SizeInPoints*$scale),$font.Style)
+                $fonts += $newFont
+                $element.Font = $newFont
+            }
+            $fit.Invoke($null,@($form,[single]$scale,$area))
+            if ($case.Name -eq 'DepsForm') {
+                # Resize event already attached in the constructed dialog.
+                $type.GetMethod('ReflowDetail',[Reflection.BindingFlags]'NonPublic,Instance').Invoke($form,$null)
+            }
+            Assert-Layout ($form.Width -le $area.Width -and $form.Height -le $area.Height) 'exceeds work area'
+        }
+        [void]$form.Handle
+        foreach ($child in $form.Controls) { [void]$child.Handle }
+        if ($area -and !$form.MinimumSize.IsEmpty -and $area.Width -eq 800) {
+            $form.Size = $form.MinimumSize
+        }
+        $form.PerformLayout()
+        $rect = $form.DisplayRectangle
+        Assert-Layout (!$form.Visible) 'unexpected visible window'
+        if (!$area -or $area.Width -gt 800) {
+            Assert-Layout ($rect.Width -ge [Math]::Round($case.Width*$scale)-1 -and
+                $rect.Height -ge [Math]::Round($case.Height*$scale)-1) "short content $rect"
+        }
+        $seen = @()
+        foreach ($c in $form.Controls) {
+            if ($c -is [Windows.Forms.Label] -and !$c.Text) { continue }
+            $id = "$($c.GetType().Name) $($c.Bounds)"
+            Assert-Layout ($rect.Contains($c.Bounds)) "outside $rect $id"
+            foreach ($prior in $seen) {
+                Assert-Layout (!$prior.Bounds.IntersectsWith($c.Bounds)) "overlap $id with $($prior.Bounds)"
+            }
+            $seen += $c
+            if ($c -is [Windows.Forms.Button]) {
+                $text = [Windows.Forms.TextRenderer]::MeasureText($c.Text,$c.Font)
+                Assert-Layout ($text.Width -lt $c.Width -and $text.Height -lt $c.Height) "clipped $id $text"
+            }
+            if ($c -is [Windows.Forms.DataGridView]) {
+                Assert-Layout ($c.Columns['name'].Width -ge [Math]::Floor(190*$scale)) 'narrow dependency column'
+            }
+            if ($c -is [Windows.Forms.ComboBox]) {
+                Assert-Layout ($c.Items.Count -eq 15) 'expected 15 languages'
+                for ($i=0; $i -lt 15; $i++) {
+                    $c.SelectedIndex = $i
+                    $label = $c.GetItemText($c.SelectedItem)
+                    $width = [Windows.Forms.TextRenderer]::MeasureText($label,$c.Font).Width
+                    Assert-Layout ($label -and $width + 21*$scale -lt $c.Width) "clipped language $i"
+                }
+            }
+        }
+        if ($form.AutoScroll) {
+            foreach ($button in $seen | Where-Object { $_ -is [Windows.Forms.Button] }) {
+                $form.ScrollControlIntoView($button)
+                Assert-Layout ($form.ClientRectangle.Contains($button.Bounds)) "unreachable $($button.Bounds) $([Windows.Forms.TextRenderer]::MeasureText($button.Text,$button.Font))"
+            }
+        }
+        if ($case.Name -eq 'SubtitleForm') {
+            Assert-Layout (@($form.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] }).Count -eq 1) 'selector missing'
+        }
+    } finally {
+        $form.Dispose()
+        foreach ($font in $fonts) { $font.Dispose() }
+    }
+}
+
+# The real application calls SetProcessDPIAware. Scope its equivalent to this
+# thread, then switch only this thread to 96 DPI for deterministic simulations.
+$original = [DpiTestThread]::SetThreadDpiAwarenessContext([IntPtr](-2))
+if (!$original.ToInt64()) { throw 'Cannot enter system-DPI-aware context' }
+try {
+    [Windows.Forms.Application]::EnableVisualStyles()
+    $graphics = [Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+    try { $dpi = $graphics.DpiX } finally { $graphics.Dispose() }
+    $mode = "system $dpi DPI"
+    foreach ($case in $cases) { Test-Layout $case ($dpi/96) $null }
+    Write-Output "PASS $mode, 5 hidden forms, 15 languages"
+    if (![DpiTestThread]::SetThreadDpiAwarenessContext([IntPtr](-1)).ToInt64()) { throw 'Cannot enter 96 DPI context' }
+    foreach ($percent in 100,125,150,200) {
+        foreach ($area in [Drawing.Size]::new(3840,2160),[Drawing.Size]::new(800,540)) {
+            $mode = "simulated $percent% $area"
+            foreach ($case in $cases) { Test-Layout $case ($percent/100) $area }
+            Write-Output "PASS $mode, 5 hidden forms, 15 languages"
+        }
+    }
+} finally {
+    [void][DpiTestThread]::SetThreadDpiAwarenessContext($original)
+}

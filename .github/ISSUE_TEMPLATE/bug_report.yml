@@ -27,8 +27,8 @@ body:
         - 依赖扫描 / 启动（[MISS] / [WARN]）
         - "[1/4] Encoding video / flags 校验"
         - "[2/4] Audio（提音轨 / Wwise 转换）"
-        - "[3/4] Packaging patch_N"
-        - "[4/4] Verify (full-frame decode)"
+        - "[3/4] Verify (full-frame decode)"
+        - "[4/4] Packaging patch_N"
         - 打包成功，但游戏内异常（无声 / 花屏 / 崩溃 / mod 不生效）
         - 其它
     validations:

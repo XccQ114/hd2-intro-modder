@@ -31,12 +31,12 @@ function Analyze-Bink([string]$Path) {
         0x7000 { "16bit-stereo" }; 0x6000 { "16bit-mono" }; 0x5000 { "8bit-mono" }
         0x4000 { "8bit-stereo" }; default { ("fmt-" + $fmtHi.ToString("X4")) }
     }
-    $fps = $f1C
-    $durSec = if ($fps -gt 0) { [math]::Round($f10 / $fps, 2) } else { 0 }
-    return ("{0}`t{1}`tlen={2}`tavg={3}`tmax={4}`tfr={5}`t{6}x{7}`t{8}fps`t{9}s`ttr={10}`tfl=0x{11:X8}`t+28={12}`t2C=0x{13:X8}`t+30={14}`taud=0x{15:X8}({16}@{17}Hz)`t+38={18}`t+3C={19}`t+40={20}`t+44={21}" -f `
-        $name, $magic, $f04, $f08, $f0C, $f10, $f14, $f18, $fps, $durSec, $f20, `
+    $fps = if ($f20 -gt 0) { [double]$f1C / $f20 } else { 0 }
+    $durSec = if ($fps -gt 0) { [math]::Round($f08 / $fps, 2) } else { 0 }
+    return ("{0}`t{1}`tlen={2}`tframes={3}`tmax={4}`tcapacity={5}`t{6}x{7}`t{8}fps`t{9}s`tden={10}`tfl=0x{11:X8}`t+28={12}`t2C=0x{13:X8}`t+30={14}`taud=0x{15:X8}({16}@{17}Hz)`t+38={18}`t+3C={19}`t+40={20}`t+44={21}" -f `
+        $name, $magic, $f04, $f08, $f0C, $f10, $f14, $f18, ([Math]::Round($fps, 6)), $durSec, $f20, `
         $f24, $f28, $f2C, $f30, $f34, $audioDesc, $rate, $f38, $f3C, $f40, $f44)
 }
 
-Write-Output "name`tmagic`t+04len`tavg`tmax`tfr`tres`tfps`tdur`ttr`tflags`t+28`t0x2C`t+30`taud(type@rate)`t+38`t+3C`t+40`t+44"
+Write-Output "name`tmagic`t+04len`tframes`tmax`tcapacity`tres`tfps`tdur`tden`tflags`t+28`t0x2C`t+30`taud(type@rate)`t+38`t+3C`t+40`t+44"
 foreach ($p in $Paths) { Write-Output (Analyze-Bink $p) }

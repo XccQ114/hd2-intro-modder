@@ -1,4 +1,4 @@
-# build-mod.ps1 - HD2 intro replacement mod generator (v1.3.4)
+# build-mod.ps1 - HD2 intro replacement mod generator (local development build)
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File build-mod.ps1 -Video video.mp4
 #   powershell -ExecutionPolicy Bypass -File build-mod.ps1 -Video video.mp4 -Num 1 -Zip
@@ -9,10 +9,12 @@
 #   -Wem    ready-made .wem audio (skip Wwise)
 #   -Out    output dir (default: output\<video-name>\)
 #   -Zip    zip the result
+#   -NoCache skip both reads and writes of the video cache
+#   -ForceRebuild ignore both levels and refresh them after a successful build
 #   -Wwise  path to WwiseConsole.exe (or its folder)
 #   -Wproj  path to a Wwise Audio Conversion project (.wproj)
-#   -GameDir path to the Helldivers 2 install (its bink2w64.dll is needed for audio
-#            extraction and the decode check; auto-detected from Steam/registry otherwise)
+#   -GameDir path to the Helldivers 2 install (its bink2w64.dll is needed for video
+#            validation; auto-detected from Steam/registry otherwise)
 
 param(
     [Parameter(Position=0)][string]$Video,
@@ -22,18 +24,35 @@ param(
     [switch]$Zip,
     [string]$Wwise = "",
     [string]$Wproj = "",
-    [string]$GameDir = ""
+    [string]$GameDir = "",
+    [switch]$NoCache,
+    [switch]$ForceRebuild
 )
 
+$NoticeWork = $null
+$SourceLock = $null
+$Bk2Lock = $null
+$BuildWork = $null
+$BinkWorkDir = $null
+$BuildId = [guid]::NewGuid().ToString('N')
+
 function Stop-Script([int]$code = 0) {
-    # drop the staged bink tools + commercial DLL so nothing is left in %TEMP%
-    try {
-        $wd = Join-Path $env:TEMP 'hd2_bink_work'
-        if (Test-Path -LiteralPath $wd) { Remove-Item -LiteralPath $wd -Recurse -Force -ErrorAction SilentlyContinue }
-    } catch { }
-    Write-Host ""
-    Read-Host "Press Enter to close this window"
+    if ($SourceLock) { $SourceLock.Dispose() }
+    if ($Bk2Lock) { $Bk2Lock.Dispose() }
+    # Only remove paths created for this build. Never clean the caller's -Out.
+    foreach ($path in @($BinkWorkDir, $BuildWork, $NoticeWork)) {
+        if ($path -and (Test-Path -LiteralPath $path)) {
+            Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    try { Stop-Transcript | Out-Null } catch { }
+    try { if (-not [Console]::IsInputRedirected) { Read-Host "Press Enter to close this window" } } catch { }
     exit $code
+}
+
+if ($NoCache -and $ForceRebuild) {
+    Write-Host '[FATAL] Choose either -ForceRebuild (refresh) or -NoCache (bypass).' -ForegroundColor Red
+    Stop-Script 1
 }
 
 if (-not $Video) {
@@ -61,7 +80,7 @@ $ErrorActionPreference = 'Stop'
 # each run writes a timestamped log into log\; keep the latest 20, delete older ones
 $LogDir = Join-Path $PSScriptRoot 'log'
 New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
-$LogFile = Join-Path $LogDir ("build-mod-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + ".log")
+$LogFile = Join-Path $LogDir ("build-mod-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + $BuildId + ".log")
 $oldLogs = @(Get-ChildItem -LiteralPath $LogDir -Filter 'build-mod-*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -Skip 19)
 foreach ($l in $oldLogs) { Remove-Item -LiteralPath $l.FullName -Force -ErrorAction SilentlyContinue }
 # flags-mismatch reports get the same rotation, otherwise a machine that keeps failing fills
@@ -73,13 +92,7 @@ trap {
     Write-Host ""
     Write-Host ("[ERROR] Unexpected error: " + $_.Exception.Message) -ForegroundColor Red
     Write-Host ($_.ScriptStackTrace) -ForegroundColor DarkGray
-    try {
-        $wd = Join-Path $env:TEMP 'hd2_bink_work'
-        if (Test-Path -LiteralPath $wd) { Remove-Item -LiteralPath $wd -Recurse -Force -ErrorAction SilentlyContinue }
-    } catch { }
-    try { Stop-Transcript | Out-Null } catch { }
-    Read-Host "Press Enter to close this window"
-    exit 1
+    Stop-Script 1
 }
 
 # ---- paths ----
@@ -93,9 +106,10 @@ $OutRoot = Join-Path $Root 'output'
 $CfgFile = Join-Path $Root 'config.json'
 
 $EncodePs1   = Join-Path $Tools 'encode.ps1'
-$AnalyzePs1  = Join-Path $Scripts 'analyze-bink.ps1'
 $MakePatchPy = Join-Path $PySrc 'make-final-patch2.py'
-$BinkExtract = Join-Path $Bink 'BinkExtractAudio.exe'
+. (Join-Path $Scripts 'media.ps1')
+. (Join-Path $Scripts 'encoder.ps1')
+. (Join-Path $Scripts 'cache.ps1')
 $BinkTest    = Join-Path $Bink 'binktest.exe'
 $V1   = Join-Path $Assets '83cc35d311ee2648.stream'
 $Base = Join-Path $Assets '9ba626afa44a3aa3.patch_0'
@@ -134,7 +148,15 @@ function W([string]$msg, [string]$color = 'White') { Write-Host $msg -Foreground
 function Move-FailedOutput {
     param([string]$Dir, [string]$Reason, [string]$Stamp = '')
     if (-not (Test-Path -LiteralPath $Dir)) { return }
+    if ($Bk2Lock) { $Bk2Lock.Dispose() }
     $failedRoot = Join-Path $OutRoot 'failed'
+    foreach ($parent in @($OutRoot,$failedRoot)) {
+        if ((Test-Path -LiteralPath $parent) -and
+            ([IO.File]::GetAttributes($parent) -band [IO.FileAttributes]::ReparsePoint)) {
+            W '  [WARN] quarantine skipped on a redirected output directory.' 'Yellow'
+            return
+        }
+    }
     New-Item -ItemType Directory -Path $failedRoot -Force | Out-Null
     # A caller that already wrote a report naming the quarantine path passes its own stamp,
     # so the report and the folder agree to the second.
@@ -143,7 +165,11 @@ function Move-FailedOutput {
     try { Set-Content -LiteralPath (Join-Path $Dir 'FAILED.txt') -Value $Reason -Encoding utf8 } catch { }
     Move-Item -LiteralPath $Dir -Destination $dest -Force -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $dest) { W ("  [QUARANTINE] unusable output moved to: " + $dest) "Red" }
-    $all = @(Get-ChildItem -LiteralPath $failedRoot -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+    $all = @(Get-ChildItem -LiteralPath $failedRoot -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -cmatch '^work-[0-9a-f]{32}-[0-9]{8}-[0-9]{6}$' -and
+            -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            (Test-Path -LiteralPath (Join-Path $_.FullName 'FAILED.txt') -PathType Leaf) } |
+        Sort-Object LastWriteTime -Descending)
     if ($all.Count -gt $MaxFailedKept) {
         foreach ($d in ($all | Select-Object -Skip $MaxFailedKept)) {
             Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
@@ -172,35 +198,6 @@ function Save-Cfg {
 }
 
 # ---- finders ----
-function Find-Radvideo64 {
-    $cmd = Get-Command radvideo64 -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    foreach ($p in @(
-        (Join-Path $Root 'radvideo64.exe'),
-        (Join-Path $Root 'RADVideo\radvideo64.exe'),
-        (Join-Path $Tools 'radvideo64.exe'),
-        'C:\Program Files\RAD Video Tools\radvideo64.exe',
-        'C:\Program Files (x86)\RAD Video Tools\radvideo64.exe',
-        'C:\Program Files\RADVideo\radvideo64.exe',
-        'C:\Program Files (x86)\RADVideo\radvideo64.exe'
-    )) { if (Test-Path -LiteralPath $p) { return $p } }
-    return $null
-}
-
-function Get-EncoderInfo([string]$Path) {
-    # The flags word bink2c writes depends on which build of RAD Video Tools produced the
-    # file, so a report that only says "flags=0x..." cannot be acted on. Print the file
-    # version plus a short SHA256 so two machines can be compared without shipping the exe.
-    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return 'not found' }
-    $ver = ''
-    try { $ver = [string](Get-Item -LiteralPath $Path).VersionInfo.FileVersion } catch { }
-    if (-not $ver) { $ver = 'unknown' }
-    $sha = ''
-    try { $sha = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.Substring(0, 12).ToLower() } catch { }
-    if ($sha) { return ($ver + ' [' + $sha + ']') }
-    return $ver
-}
-
 # RAD Video Tools 2026.11 (the current download as of 2026-11-26) writes an extra flags bit on
 # top of the accepted value. Measured locally on 2026.11 with the same clip, versus 2025.05 and
 # 2026.06 which both produce the plain 0x40012:
@@ -255,109 +252,8 @@ function Describe-Flags([uint32]$Flags, [string]$Magic = '') {
     return ($parts -join ', ')
 }
 
-# A BINK track the encoder never actually carried shows up as a full-length WAV of zeros:
-# BinkExtractAudio writes the file happily, the old checks (exists? non-empty?) pass, and the
-# pipeline ships a silent mod. Parse the WAV header for format/duration and sample the data so
-# the run says so out loud.
-function Get-WavInfo([string]$Path) {
-    $info = @{ Ok = $false; Seconds = 0.0; Rate = 0; Channels = 0; Bits = 0; DataBytes = 0; Silent = $false }
-    if (-not (Test-Path -LiteralPath $Path)) { return $info }
-    $fs = $null
-    try {
-        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-        $br = New-Object System.IO.BinaryReader($fs)
-        if ([System.Text.Encoding]::ASCII.GetString($br.ReadBytes(4)) -ne 'RIFF') { return $info }
-        [void]$br.ReadUInt32()
-        if ([System.Text.Encoding]::ASCII.GetString($br.ReadBytes(4)) -ne 'WAVE') { return $info }
-        $rate = 0; $ch = 0; $bits = 0; $byteRate = 0
-        [int64]$dataSize = 0; [int64]$dataPos = -1
-        while ($fs.Position -le ($fs.Length - 8)) {
-            $id = [System.Text.Encoding]::ASCII.GetString($br.ReadBytes(4))
-            [int64]$size = $br.ReadUInt32()
-            if ($id -eq 'fmt ') {
-                [void]$br.ReadUInt16()
-                $ch = [int]$br.ReadUInt16()
-                $rate = [int]$br.ReadUInt32()
-                $byteRate = [int]$br.ReadUInt32()
-                [void]$br.ReadUInt16()
-                $bits = [int]$br.ReadUInt16()
-                $rest = [int64]$size - 16
-                if ($rest -gt 0) { [void]$br.ReadBytes([int]$rest) }
-            } elseif ($id -eq 'data') {
-                $dataSize = $size
-                $dataPos = [int64]$fs.Position
-                # streaming writers leave 0xFFFFFFFF here: clamp to what the file really holds
-                $remain = [int64]$fs.Length - $dataPos
-                if ($dataSize -gt $remain) { $dataSize = $remain }
-                # a sane file puts fmt first; if it did not, keep walking to find it
-                if ($rate -gt 0 -and $ch -gt 0) { break }
-                [void]$fs.Seek($dataPos + $dataSize, [System.IO.SeekOrigin]::Begin)
-            } else {
-                if ($size -le 0) { break }
-                [void]$fs.Seek($size, [System.IO.SeekOrigin]::Current)
-            }
-        }
-        $info.Rate = $rate; $info.Channels = $ch; $info.Bits = $bits; $info.DataBytes = $dataSize
-        # byteRate is the authoritative figure (ADPCM / float / 8-bit all differ from the PCM formula)
-        $bytesPerSec = if ($byteRate -gt 0) { [double]$byteRate } else { ([double]$rate * $ch * [Math]::Max(1, $bits)) / 8.0 }
-        if ($bytesPerSec -gt 0 -and $dataSize -gt 0) { $info.Seconds = [math]::Round($dataSize / $bytesPerSec, 2) }
-        if ($dataPos -ge 0 -and $dataSize -gt 0) {
-            # Sample 8 windows spread over the data. First/middle alone called a track with a
-            # quiet intro and a quiet middle "silent" even though 90% of it was audio.
-            $win = [int64]32768
-            $step = [int64][Math]::Max([int64]1, [int64][Math]::Floor($dataSize / 8))
-            $silentByte = if ($bits -eq 8) { [byte]128 } else { [byte]0 }
-            $allZero = $true
-            for ($i = 0; $i -lt 8; $i++) {
-                $off = $dataPos + ($step * $i)
-                if ($off -ge ($dataPos + $dataSize)) { break }
-                $take = [int][Math]::Min($win, ($dataPos + $dataSize - $off))
-                [void]$fs.Seek($off, [System.IO.SeekOrigin]::Begin)
-                $buf = $br.ReadBytes($take)
-                foreach ($by in $buf) { if ($by -ne $silentByte) { $allZero = $false; break } }
-                if (-not $allZero) { break }
-            }
-            $info.Silent = $allZero
-        }
-        $info.Ok = ($rate -gt 0 -and $ch -gt 0 -and $dataSize -gt 0)
-    } catch {
-        return $info
-    } finally {
-        if ($fs) { $fs.Dispose() }
-    }
-    return $info
-}
-
-function Find-Python {
-    # 1. via PATH (python / py launcher)
-    foreach ($c in @('python','py')) {
-        if (Get-Command $c -ErrorAction SilentlyContinue) {
-            try {
-                $v = (& $c --version 2>&1 | Select-Object -First 1)
-                if ($LASTEXITCODE -eq 0 -and $v) { return $c }
-            } catch { }
-        }
-    }
-    # 2. via common install locations (absolute paths, no PATH needed)
-    $candidates = @(
-        (Join-Path $DepsRoot 'python\python.exe'),
-        (Join-Path $env:LOCALAPPDATA 'Python\bin\python.exe'),
-        (Join-Path $env:LOCALAPPDATA 'Programs\Python\*\python.exe'),
-        'C:\Python*\python.exe',
-        'C:\Program Files\Python*\python.exe',
-        'C:\Program Files (x86)\Python*\python.exe'
-    )
-    foreach ($p in $candidates) {
-        $exe = Get-Item -Path $p -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($exe) {
-            try {
-                $v = (& $exe.FullName --version 2>&1 | Select-Object -First 1)
-                if ($LASTEXITCODE -eq 0 -and $v) { return $exe.FullName }
-            } catch { }
-        }
-    }
-    return $null
-}
+. (Join-Path $Scripts 'python-runtime.ps1')
+function Find-Python { return Find-Hd2PythonRuntime $DepsRoot }
 
 function Find-WwiseConsole {
     $hits = @()
@@ -493,7 +389,7 @@ function Find-Ffprobe {
     return $null
 }
 
-# ---- Helldivers 2 install (only needed for the optional decode check) ----
+# ---- Helldivers 2 install (notice reconstruction and full video check) ----
 function Get-SteamLibraryRoots {
     $roots = @()
     $steam = $null
@@ -521,7 +417,16 @@ function Get-SteamLibraryRoots {
 function Find-Hd2GameDir {
     # 1) explicit -GameDir, then the path remembered from a previous run.
     #    Accept either the game root or its bin\ folder.
-    foreach ($c in @($GameDir, [string]$cfg.gameDir)) {
+    if ($GameDir) {
+        # Never silently mix an explicit installation with a remembered one.
+        if (-not (Test-Path -LiteralPath $GameDir -PathType Container)) {
+            throw "Game directory does not exist: $GameDir"
+        }
+        $selected = Get-Item -LiteralPath $GameDir
+        if ($selected.Name -eq 'bin') { $selected = $selected.Parent }
+        return $selected.FullName
+    }
+    foreach ($c in @([string]$cfg.gameDir)) {
         if (-not $c) { continue }
         foreach ($d in @($c, (Split-Path $c -Parent))) {
             if ($d -and (Test-Path -LiteralPath (Join-Path $d 'bin\bink2w64.dll'))) { return $d }
@@ -555,14 +460,13 @@ function Find-Hd2GameDir {
     return $null
 }
 
-function Find-BinkDll {
-    # a) a copy the user dropped next to binktest.exe (manual override, always wins)
+function Find-BinkDll([string]$InstallDir) {
+    # An explicit installation takes priority over the local default.
     $local = Join-Path $Bink 'bink2w64.dll'
-    if (Test-Path -LiteralPath $local) { return $local }
+    if (-not $GameDir -and (Test-Path -LiteralPath $local -PathType Leaf)) { return $local }
     # b) the copy every Helldivers 2 installation already ships
-    $g = Find-Hd2GameDir
-    if ($g) {
-        $dll = Join-Path $g 'bin\bink2w64.dll'
+    if ($InstallDir) {
+        $dll = Join-Path $InstallDir 'bin\bink2w64.dll'
         if (Test-Path -LiteralPath $dll) { return $dll }
     }
     return $null
@@ -573,13 +477,24 @@ W "=== HD2 intro mod generator ===" "Cyan"
 
 if (-not (Test-Path -LiteralPath $Video)) { W "[FATAL] input not found: $Video" "Red"; Stop-Script 1 }
 
-$rv     = Find-Radvideo64
-$rvInfo = Get-EncoderInfo $rv
+$rv = Find-Radvideo64Path $Root
+$rvInfo = 'not found'
+if ($rv) {
+    $radIdentity = Get-ToolIdentity $rv
+    $rv = $radIdentity.Path
+    $rvInfo = Format-EncoderIdentity $radIdentity
+}
 $rvWarn = Get-EncoderWarning $rvInfo
 $py     = Find-Python
-$ww     = Find-WwiseConsole
-$wproj  = Find-Wproj
+$ww = $null
+if (-not $Wem) {
+    $ww = Find-WwiseConsole
+    $wproj = Find-Wproj
+}
 $gameDirFound = Find-Hd2GameDir
+if ($GameDir) {
+    W "  [INFO] resolved game directory: $gameDirFound" "DarkGray"
+}
 $ffmpegExe  = Find-Ffmpeg
 $ffprobeExe = Find-Ffprobe
 
@@ -588,8 +503,35 @@ $ffprobeExe = Find-Ffprobe
 # package (which keeps the published download free of game assets). When
 # assets\83cc35d311ee2648.stream is absent we rebuild it from the player's own
 # bundles.*.nxa - byte-for-byte identical to what the game ships (verified by SHA256).
+function Test-NoticeStream([string]$Path) {
+    # The vanilla notice has its own format rules. Do not apply the intro flag gate.
+    if (-not [IO.File]::Exists($Path)) { return $false }
+    $file = [IO.File]::OpenRead($Path)
+    try {
+        $head = New-Object byte[] 12
+        return ($file.Length -ge 0x50 -and $file.Read($head,0,12) -eq 12 -and
+            [Text.Encoding]::ASCII.GetString($head,0,4) -ceq 'KB2n' -and
+            [BitConverter]::ToUInt32($head,8) -gt 0 -and
+            ([long][BitConverter]::ToUInt32($head,4) + 8) -eq $file.Length)
+    } finally { $file.Dispose() }
+}
+
 $NoticePackage = '83cc35d311ee2648'
-if (-not (Test-Path -LiteralPath $V1)) {
+$defaultNotice = $V1
+$explicitBundles = $false
+if ($GameDir) {
+    $dataDir = Join-Path $gameDirFound 'data'
+    if ((Test-Path -LiteralPath $dataDir -PathType Container) -and
+        (Get-ChildItem -LiteralPath $dataDir -Filter 'bundles.*.nxa' -File | Select-Object -First 1)) {
+        # Never overwrite the default notice when building against another install.
+        $explicitBundles = $true
+    } elseif (Test-Path -LiteralPath $V1 -PathType Leaf) {
+        W "  [WARN] no bundles under $dataDir. Using the existing notice: $V1" "Yellow"
+    }
+}
+if ($explicitBundles -or -not (Test-NoticeStream $defaultNotice)) {
+    $NoticeWork = Join-Path $OutRoot ('notice-' + $BuildId)
+    $V1 = Join-Path $NoticeWork ($NoticePackage + '.stream')
     W "[0] vanilla notice video (not bundled - rebuilding from your game)" "Yellow"
     $ExtractPy = Join-Path $Tools 'extract-vanilla.py'
     if (-not $gameDirFound) {
@@ -599,18 +541,22 @@ if (-not (Test-Path -LiteralPath $V1)) {
     } elseif (-not (Test-Path -LiteralPath $ExtractPy)) {
         W "  [MISS] missing helper: $ExtractPy" "Red"
     } else {
-        & $py $ExtractPy (Join-Path $gameDirFound 'data') $NoticePackage $Assets
-        # the helper also writes the package container and a .gpu_resources sibling;
-        # this project only needs the .stream, so drop the leftovers.
-        foreach ($junk in @((Join-Path $Assets $NoticePackage), (Join-Path $Assets ($NoticePackage + '.gpu_resources')))) {
-            if (Test-Path -LiteralPath $junk) { Remove-Item -LiteralPath $junk -Force -ErrorAction SilentlyContinue }
+        # All siblings stay private. Publish only a complete stream, never replace
+        # the user's files or delete pre-existing package/gpu_resources siblings.
+        & $py $ExtractPy (Join-Path $gameDirFound 'data') $NoticePackage $NoticeWork
+        if ($LASTEXITCODE -ne 0 -or -not (Test-NoticeStream $V1)) {
+            throw 'Notice extraction failed or produced an incomplete stream.'
         }
-        if (Test-Path -LiteralPath $V1) {
-            W ("  [OK]   rebuilt from bundles (" + (Get-Item -LiteralPath $V1).Length + " bytes)") "Green"
-        } else {
-            W "  [MISS] rebuild failed - see the message above." "Red"
-            W "         You can also place the file manually at: $V1" "Red"
+        if (-not $GameDir) {
+            try {
+                [IO.File]::Move($V1,$defaultNotice)
+                $V1 = $defaultNotice
+            } catch [IO.IOException] {
+                if (-not [IO.File]::Exists($defaultNotice)) { throw }
+                W '  [INFO] kept existing notice and used the fresh private copy.' 'DarkGray'
+            }
         }
+        W ("  [OK]   rebuilt from bundles (" + (Get-Item -LiteralPath $V1).Length + " bytes)") "Green"
     }
 }
 
@@ -619,7 +565,6 @@ $builtin = @(
     @{ n = 'base container';  p = $Base },
     @{ n = 'notice video';    p = $V1 },
     @{ n = 'binktest.exe';    p = $BinkTest },
-    @{ n = 'BinkExtractAudio';p = $BinkExtract },
     @{ n = 'make-final-patch2.py'; p = $MakePatchPy },
     @{ n = 'encode.ps1';      p = $EncodePs1 }
 )
@@ -631,7 +576,7 @@ foreach ($b in $builtin) {
 }
 
 if ($verboseDeps) { W "[2] radvideo64 (video encoder)" "Yellow" }
-if ($rv) { if ($verboseDeps) { W "  [OK]   $rv  (v$rvInfo)" "Green" } }
+if ($rv) { W "  [OK]   $rv  (v$rvInfo)" "Green" }
 else { W "  [MISS] Install RAD Video Tools (free) from https://www.radgametools.com/bnkdown.htm" "Red"
        W "         or drop radvideo64.exe into: $Root" "Red" }
 # Warn on every run, cached or not: this one costs the user an entire encode if it is missed.
@@ -642,7 +587,7 @@ if ($rvWarn) {
 
 if ($verboseDeps) { W "[3] python (packager)" "Yellow" }
 if ($py) { if ($verboseDeps) { W "  [OK]   $py" "Green" } }
-else { W "  [MISS] Install Python 3 from https://www.python.org/downloads/ (tick 'Add to PATH')" "Red" }
+else { W "  [MISS] Install Python 3.8+ from https://www.python.org/downloads/ (tick 'Add to PATH')" "Red" }
 
 if ($verboseDeps) { W "[4] ffmpeg + ffprobe (resolution guards)" "Yellow" }
 if ($ffmpegExe -and $ffprobeExe) { if ($verboseDeps) { W "  [OK]   $ffmpegExe" "Green" } }
@@ -657,8 +602,12 @@ else {
 
 if ($verboseDeps) { W "[5] audio" "Yellow" }
 if ($Wem) {
-    if (Test-Path -LiteralPath $Wem) { if ($verboseDeps) { W "  [OK]   ready-made wem: $Wem" "Green" } }
-    else { W "  [FATAL] -Wem file not found: $Wem" "Red"; Stop-Script 1 }
+    if (-not (Test-Path -LiteralPath $Wem -PathType Leaf) -or -not (Test-WemFile (Resolve-Path -LiteralPath $Wem).Path)) {
+        W "  [FATAL] -Wem missing or invalid RIFF/WAVE file: $Wem" "Red"
+        Stop-Script 1
+    }
+    $Wem = (Resolve-Path -LiteralPath $Wem).Path
+    if ($verboseDeps) { W "  [OK]   ready-made wem: $Wem" "Green" }
 } elseif ($ww -and $wproj) {
     if ($verboseDeps) { W "  [OK]   WwiseConsole: $ww" "Green" }
     if ($verboseDeps) { W "  [OK]   wproj: $wproj" "Green" }
@@ -671,34 +620,19 @@ if ($Wem) {
     W "         OR pass a ready-made .wem via -Wem to skip Wwise entirely." "Yellow"
 }
 
-# bink2w64.dll is needed by BOTH bundled bink tools: BinkExtractAudio reads the BINK
-# audio track out of the encoded .bk2, and binktest decodes frames. It is a commercial
-# RAD Game Tools / Epic Games Tools DLL, so it is deliberately NOT shipped with this
-# package. We take the copy the game itself installed and stage both tools plus that DLL
-# in a temp work dir - neither the package folder nor the game folder gets touched.
-if ($verboseDeps) { W "[6] bink2w64.dll (audio extraction + decode check)" "Yellow" }
-$binkDll = Find-BinkDll
-$BinkWorkExe  = $BinkExtract
-$BinkWorkTest = $BinkTest
-$BinkWorkDir  = Join-Path $env:TEMP 'hd2_bink_work'
+# Keep the existing -Wem option for building without a local decoder.
+if ($verboseDeps) { W "[6] bink2w64.dll (full video decode)" "Yellow" }
+$binkDll = Find-BinkDll $gameDirFound
 if ($binkDll) {
-    if (Test-Path -LiteralPath $BinkWorkDir) { Remove-Item -LiteralPath $BinkWorkDir -Recurse -Force -ErrorAction SilentlyContinue }
-    New-Item -ItemType Directory -Path $BinkWorkDir -Force | Out-Null
-    Copy-Item -LiteralPath $BinkExtract -Destination $BinkWorkDir -Force
-    Copy-Item -LiteralPath $BinkTest    -Destination $BinkWorkDir -Force
-    Copy-Item -LiteralPath $binkDll     -Destination $BinkWorkDir -Force
-    $BinkWorkExe  = Join-Path $BinkWorkDir 'BinkExtractAudio.exe'
-    $BinkWorkTest = Join-Path $BinkWorkDir 'binktest.exe'
-    if ($verboseDeps) { W "  [OK]   $binkDll" "Green" }
+    if ($verboseDeps -or $GameDir) { W "  [OK]   $binkDll" "Green" }
 } else {
-    W "  [MISS] bink2w64.dll not found - audio cannot be extracted from the video." "Red"
-    W "         Every Helldivers 2 install has it at <game>\bin\bink2w64.dll" "DarkGray"
-    W "         Pass -GameDir <path>, or drop a copy into: $Bink" "DarkGray"
-    W "         (Or supply a ready-made wem with -Wem to skip audio extraction entirely.)" "DarkGray"
+    W "  [MISS] bink2w64.dll not found. Supply -GameDir for full verification." "Red"
 }
 
 # ---- hard blockers ----
 $fatal = @()
+if (-not $binkDll -and -not $Wem) { $fatal += 'game decoder missing (provide -GameDir)' }
+if ($Num -lt 0) { $fatal += 'patch number must be non-negative' }
 if (-not $builtinOk) { $fatal += 'built-in assets missing (incomplete package)' }
 if (-not $rv)        { $fatal += 'radvideo64.exe missing' }
 if (-not $py)        { $fatal += 'python missing' }
@@ -724,135 +658,127 @@ if (-not $verboseDeps) { W "[deps] all dependencies present (cached; delete deps
 
 # ---- remember Wwise path (and the game dir, so the next run skips the search) ----
 if ($ww -and -not $cfg.wwise) { $cfg.wwise = $ww }
-if ($wproj -and -not $cfg.wproj) { $cfg.wproj = $wproj }
-if ($gameDirFound -and -not $cfg.gameDir) { $cfg.gameDir = $gameDirFound }
+if (-not $Wem -and $wproj -and -not $cfg.wproj) { $cfg.wproj = $wproj }
+if ($gameDirFound -and -not $cfg.gameDir -and -not $GameDir) { $cfg.gameDir = $gameDirFound }
 Save-Cfg
 
+# Inspect once, before starting RAD or creating files in the requested output.
+$SrcVideo = (Resolve-Path -LiteralPath $Video).Path
+$Video = $SrcVideo
+$cacheDir = $null
+if (-not $NoCache) {
+    $cacheDir = Join-Path $OutRoot '.hd2-cache-v1'
+    foreach ($path in @($OutRoot,$cacheDir)) {
+        if ([IO.Directory]::Exists($path) -and ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) {
+            W "[cache] disabled on a redirected output or cache directory." "Yellow"
+            $cacheDir = $null
+            break
+        }
+    }
+    # Keep the probe, hash, transcode, RAD and audio on the same snapshot.
+    $SourceLock = [IO.File]::OpenRead($SrcVideo)
+}
+$media = Read-MediaPlan $ffprobeExe $SrcVideo
+$srcW = $media.Width; $srcH = $media.Height; $fps = $media.Fps
+if (-not $Wem -and -not $media.Audio) {
+    W "[FATAL] No audio track in the source. Pass -Wem with a ready-made wem." "Red"
+    Stop-Script 1
+}
+
 # ================= output dir =================
-if (-not $Out) {
-    $dirName = [System.IO.Path]::GetFileNameWithoutExtension($Video)
-    $dirName = $dirName -replace '[^\x20-\x7E]', ''
-    if ([string]::IsNullOrWhiteSpace($dirName)) { $dirName = 'mod' }
+$automaticOut = -not $Out
+if ($automaticOut) {
+    $dirName = [System.IO.Path]::GetFileNameWithoutExtension($Video).TrimEnd(' ', '.')
+    if (-not $dirName -or $dirName -in @('failed','.hd2-cache-v1')) { $dirName = 'mod' }
     $Out = Join-Path $OutRoot $dirName
-    if (Test-Path -LiteralPath $Out) {
-        $i = 2
-        while (Test-Path -LiteralPath (Join-Path $OutRoot "$dirName-$i")) { $i++ }
+    $i = 2
+    while ((Test-Path -LiteralPath $Out) -or (Test-Path -LiteralPath ($Out + '.zip'))) {
         $Out = Join-Path $OutRoot "$dirName-$i"
+        $i++
     }
 }
-New-Item -ItemType Directory -Path $Out -Force | Out-Null
-W "" "Cyan"
+$Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
+if (-not $automaticOut -and $Zip -and (Test-Path -LiteralPath ($Out + '.zip'))) {
+    throw "ZIP already exists: $Out.zip. Choose a different -Out."
+}
+$BuildWork = Join-Path $OutRoot ("work-" + $BuildId)
+New-Item -ItemType Directory -Path $BuildWork -Force | Out-Null
 W "Output: $Out" "Cyan"
 
-$Bk2 = Join-Path $Out 'video.bk2'
-$ReEnc = Join-Path $Out 'reencoded-720p.mp4'
-$ReEnc2k = Join-Path $Out 'reencoded-2k60.mp4'
-
-# Keep the path the user actually handed us. The guards below REPLACE $Video with an
-# intermediate re-encode, and a report that calls that intermediate file "source" (while
-# quoting the ORIGINAL resolution next to it) is self-contradictory - the first red-team pass
-# caught exactly that.
-$SrcVideo = $Video
-
-# ---- resolution/fps guards: <720p upscale to 1280x720 (kit pitfall #15: corrupts in-game);
-#      4K >60fps downscale to 2560x1440@60 (bink encode of 4K120 takes ~1h+, 2K60 is ~4x faster) ----
-if ($ffmpegExe -and $ffprobeExe) {
-    $prevEAP = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-
-    # ---- pick the encoder for the rescale pass: NVENC when the machine really has it ----
-    # radvideo64 reads h264_nvenc output fine (verified) and NVENC is ~2.5x faster than libx264.
-    # A real 0.2s probe is used because "-encoders" lists NVENC even on machines where it fails.
-    $vEnc = @('-c:v', 'libx264', '-crf', '20')
-    $vEncName = 'libx264'
-    if ((& $ffmpegExe -hide_banner -encoders 2>$null | Out-String) -match 'h264_nvenc') {
-        $nvencProbe = Join-Path $env:TEMP ('hd2_nvenc_probe_' + (Get-Random) + '.mp4')
-        & $ffmpegExe -hide_banner -loglevel error -f lavfi -i "color=c=black:s=320x240:r=30" -t 0.2 -c:v h264_nvenc -f mp4 $nvencProbe 2>$null
-        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $nvencProbe)) {
-            $vEnc = @('-c:v', 'h264_nvenc', '-preset', 'p5', '-cq', '20')
-            $vEncName = 'h264_nvenc (GPU)'
-        }
-        Remove-Item -LiteralPath $nvencProbe -Force -ErrorAction SilentlyContinue
+$Bk2 = Join-Path $BuildWork 'video.bk2'
+$pendingAdapt = @{}
+$videoHash = $null
+if ($cacheDir -and ($media.Filter -or $binkDll)) { $videoHash = Get-ContentHash $SrcVideo }
+if ($media.Filter) {
+    $Video = Join-Path $BuildWork 'converted.mp4'
+    W "  [INFO] adapting $($srcW)x$($srcH): $($media.Filter)" "Yellow"
+    try {
+        $videoHash = Invoke-VideoAdaptation $ffmpegExe $ffprobeExe $SrcVideo $media $Video $cacheDir $videoHash $pendingAdapt -ForceRebuild:$ForceRebuild
+    } catch {
+        Move-FailedOutput -Dir $BuildWork -Reason "ffmpeg could not adapt the source"
+        throw
     }
-
-    $probe = & $ffprobeExe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 $Video 2>$null
-    $pm = [regex]::Match((($probe | Out-String)), '(\d+)x(\d+)')
-    if ($pm.Success) {
-        $srcW = [int]$pm.Groups[1].Value
-        $srcH = [int]$pm.Groups[2].Value
-        $fpsProbe = & $ffprobeExe -v error -select_streams v:0 -show_entries stream=avg_frame_rate -of csv=p=0 $Video 2>$null
-        $fps = 0.0
-        $fm = [regex]::Match((($fpsProbe | Out-String)), '(\d+(?:\.\d+)?)/(\d+)')
-        if ($fm.Success -and [int]$fm.Groups[2].Value -gt 0) { $fps = [double]$fm.Groups[1].Value / [int]$fm.Groups[2].Value }
-        if ($srcH -lt 720) {
-            W ("  [WARN] source is {0}x{1} (<720p) - would corrupt in-game. Re-encoding to 1280x720..." -f $srcW, $srcH) "Yellow"
-            & $ffmpegExe -y -i $Video -vf "scale=1280:720,setsar=1" -r 30 @vEnc -c:a aac -b:a 192k -ar 48000 $ReEnc 2>$null
-            $ffExit = $LASTEXITCODE
-            if ($ffExit -eq 0 -and (Test-Path -LiteralPath $ReEnc) -and ((Get-Item -LiteralPath $ReEnc).Length -gt 0)) {
-                $Video = $ReEnc
-                W "  [OK]   re-encoded to 1280x720" "Green"
-            } else {
-                W "  [FATAL] ffmpeg rescale failed (exit $ffExit)." "Red"
-                W "          A source below 720p cannot be used as-is: the game shows corrupted" "Red"
-                W "          video. Refusing to produce an unusable mod." "Red"
-                Move-FailedOutput -Dir $Out -Reason "ffmpeg rescale of a below-720p source failed (exit $ffExit)"
-                Stop-Script 1
-            }
-        } elseif ($srcH -gt 1440 -or $fps -gt 60) {
-            # Caps: 2560x1440 and 60fps (frame rate follows the source below that).
-            # Why: bink2c cost scales with pixels x frames, and it is CPU-only (RAD: "massively
-            # multi-threaded", no GPU path). The 2026-08-30 run died after 30 min on a
-            # 3840x2160@120 source. For reference the vanilla intro is 1280x720@30 and the
-            # vanilla notice is 3840x2160@30, so both sit inside these caps.
-            $outFps = 30
-            if ($fps -ge 1) { $outFps = [int][Math]::Floor([Math]::Min($fps, 60.0)) }
-            $scaleTo = if ($srcH -gt 1440) { 'scale=2560:1440,setsar=1' } else { 'scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1' }
-            W ("  [WARN] source is {0}x{1} @ {2:N0}fps - above the 1440p/60fps cap. Re-encoding to {3}fps with {4}..." -f $srcW, $srcH, $fps, $outFps, $vEncName) "Yellow"
-            & $ffmpegExe -y -i $Video -vf $scaleTo -r $outFps @vEnc -c:a aac -b:a 192k -ar 48000 $ReEnc2k 2>$null
-            $ffExit = $LASTEXITCODE
-            if ($ffExit -eq 0 -and (Test-Path -LiteralPath $ReEnc2k) -and ((Get-Item -LiteralPath $ReEnc2k).Length -gt 0)) {
-                $Video = $ReEnc2k
-                W "  [OK]   re-encoded (bink encode time cut dramatically)" "Green"
-            } else {
-                W "  [WARN] ffmpeg downscale failed (exit $ffExit) - continuing with the original." "Yellow"
-                W "         The mod will still be valid, but bink2c is CPU-only: an oversized" "Yellow"
-                W "         source can take a very long time (the encoder timeout is 2 hours)." "Yellow"
-            }
-        }
-    }
-    $ErrorActionPreference = $prevEAP
+    if (-not $videoHash) { Write-Host 'HD2_CACHE|L1|OFF' }
+    elseif ($ForceRebuild) { Write-Host 'HD2_CACHE|L1|FORCE' }
+    elseif ($pendingAdapt.Entry) { Write-Host 'HD2_CACHE|L1|MISS' }
+    else { Write-Host 'HD2_CACHE|L1|HIT' }
 } else {
-    W "  [INFO] ffmpeg not found - skipping resolution/fps guards (install ffmpeg for auto 720p fix and 4K>60fps downscale)" "DarkGray"
+    Write-Host 'HD2_CACHE|L1|SKIP'
 }
 
 # ================= 1. encode =================
 W "" "Cyan"
-W "[1/4] Encoding video (radvideo64 GUI will pop up; it auto-closes on its own - do not touch it)..." "Yellow"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EncodePs1 -Video $Video -Output $Bk2
-if ($LASTEXITCODE -ne 0) { W "[FATAL] encode failed" "Red"; Stop-Script 1 }
-if (-not (Test-Path -LiteralPath $Bk2) -or (Get-Item -LiteralPath $Bk2).Length -eq 0) { W "[FATAL] encode produced no output" "Red"; Stop-Script 1 }
+W "[1/4] Encoding video (RAD closes automatically)..." "Yellow"
+$verification = $null
+$bk2Entry = $null
+$bk2Hit = $false
+if ($cacheDir -and $binkDll) {
+    # Hash the actual RAD input. L1 already computed this for converted files.
+    if (-not $videoHash) { $videoHash = Get-ContentHash $Video }
+    $bk2Entry = New-Bk2CacheEntry $cacheDir $videoHash $radIdentity
+    if (-not $ForceRebuild) { $bk2Hit = [bool](Restore-VideoCache $bk2Entry $Bk2) }
+}
+if (-not $bk2Entry) { Write-Host 'HD2_CACHE|L2|OFF' }
+elseif ($ForceRebuild) { Write-Host 'HD2_CACHE|L2|FORCE' }
+elseif ($bk2Hit) { Write-Host 'HD2_CACHE|L2|HIT' }
+else { Write-Host 'HD2_CACHE|L2|MISS' }
+if (-not $bk2Hit) {
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EncodePs1 -Video $Video -Output $Bk2 -EncoderPath $rv -ExpectedSHA256 $radIdentity.SHA256
+    if ($LASTEXITCODE -ne 0) { W "[FATAL] encode failed" "Red"; Stop-Script 1 }
+    if (-not (Test-Path -LiteralPath $Bk2) -or (Get-Item -LiteralPath $Bk2).Length -eq 0) { W "[FATAL] encode produced no output" "Red"; Stop-Script 1 }
+}
+
+function Reject-Bk2CacheHit {
+    if ($bk2Hit) {
+        Write-Host 'HD2_CACHE|L2|REJECT'
+        W "[cache] rejecting bk2 after validation failure" "Yellow"
+        Remove-RejectedVideoCache $bk2Entry
+    }
+}
 
 # flags check (must be 0x40012)
 # Raised to a hard gate in v1.1.0 after a bit-level comparison: 0x40010 crashes the game.
 # v1.3.0: the check now reports WHAT the flags mean and WHICH encoder build wrote them,
 # because a bare "flags=0x..." line (the shape of the only external bug report so far,
 # flags=0x8040012) cannot be diagnosed without the encoder identity.
-$ana = powershell.exe -NoProfile -ExecutionPolicy Bypass -File $AnalyzePs1 -Paths $Bk2 2>$null
-$fm = [regex]::Match((($ana | Out-String)), 'fl=0x([0-9A-Fa-f]+)')
-if ($fm.Success) {
-    $flags = [Convert]::ToUInt32($fm.Groups[1].Value, 16)
-    if ($flags -eq 0x40012) {
+$header = New-Object byte[] 0x50
+# Keep the checked bytes stable until packaging and cache publication finish.
+$Bk2Lock = [IO.File]::OpenRead($Bk2)
+$bytesRead = $Bk2Lock.Read($header, 0, $header.Length)
+if ($bytesRead -eq $header.Length) {
+    $magic = [Text.Encoding]::ASCII.GetString($header, 0, 4)
+    $flags = [BitConverter]::ToUInt32($header, 0x24)
+    $expectedFrames = [BitConverter]::ToUInt32($header, 8)
+    if ($magic -ceq 'KB2n' -and $flags -eq 0x40012 -and $expectedFrames -gt 0) {
         W "  [OK]   flags=0x40012 (game-compatible)" "Green"
     } else {
+        Reject-Bk2CacheHit
         $diff = $flags -bxor [uint32]0x40012
-        # container magic: the flags rules only hold for a KB2n (Bink 2) intro container
-        $magic = ''
-        try {
-            $hfs = [System.IO.File]::Open($Bk2, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-            try { $hb = New-Object byte[] 4; [void]$hfs.Read($hb, 0, 4); $magic = [System.Text.Encoding]::ASCII.GetString($hb) } finally { $hfs.Dispose() }
-        } catch { }
         $flagsText = Describe-Flags $flags $magic
-        W ("  [FATAL] flags=0x{0:X8} - the game requires 0x40012 and may crash otherwise." -f $flags) "Red"
+        $reason = if ($magic -cne 'KB2n') { 'encoded .bk2 does not have the KB2n signature' }
+                  elseif (-not $expectedFrames) { 'encoded .bk2 has zero frames' }
+                  else { 'encoded .bk2 has flags=0x' + $flags.ToString('X8') + ' instead of 0x40012' }
+        W "  [FATAL] $reason" "Red"
         W ("          container: " + $(if ($magic) { $magic } else { 'unreadable' }) + "   differing bits vs 0x40012: 0x" + $diff.ToString('X8')) "Red"
         W ("          decoded: " + $flagsText) "Red"
         W "          Refusing to produce a mod that can crash the game." "Red"
@@ -864,7 +790,7 @@ if ($fm.Success) {
         if ($srcW -and $srcH) { $srcDesc = ("{0}x{1}" -f $srcW, $srcH) }
         if ($fps) { $srcDesc = $srcDesc + (' @ ' + ([double]$fps).ToString('0.00', $inv) + 'fps') }
         $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-        $quarantine = Join-Path (Join-Path $OutRoot 'failed') ((Split-Path $Out -Leaf) + '-' + $stamp)
+        $quarantine = Join-Path (Join-Path $OutRoot 'failed') ((Split-Path $BuildWork -Leaf) + '-' + $stamp)
         $rep = @()
         $rep += 'HD2 intro modder - flags mismatch report'
         $rep += ('generated : ' + (Get-Date).ToString('s'))
@@ -873,11 +799,12 @@ if ($fm.Success) {
         $rep += ('output    : ' + $Out)
         $rep += ('encoded   : ' + $Bk2)
         $rep += ('quarantine: ' + $quarantine)
+        if ($bk2Hit) { $rep += 'cache     : rejected cached video' }
         $rep += ('encoder   : ' + $rv + '  (v' + $rvInfo + ')')
+        $rep += ('sha256    : ' + $radIdentity.SHA256)
         if ($rvWarn) { $rep += ('advice    : ' + $rvWarn) }
         $rep += ('container : ' + $(if ($magic) { $magic } else { 'unreadable' }) + '  (the game only accepts KB2n)')
-        $rep += ('command   : radvideo64.exe bink2c "<in>" "<out>" /V6344  (what encode.ps1 intends to pass;')
-        $rep += '            a different result means the encoder build or its GUI settings differ)'
+        $rep += ('command   : radvideo64.exe bink2c "<in>" "<out>" ' + $RadSwitch)
         $rep += ('flags     : 0x' + $flags.ToString('X8') + '   expected 0x40012   diff 0x' + $diff.ToString('X8'))
         $rep += ('decoded   : ' + $flagsText)
         $rep += ('expected  : ' + (Describe-Flags ([uint32]0x40012) $magic) + '   (what the game wants)')
@@ -904,13 +831,14 @@ if ($fm.Success) {
         try { Set-Content -LiteralPath $repFile -Value $rep -Encoding utf8 } catch { }
         foreach ($l in $rep) { W ('          ' + $l) "DarkGray" }
         if (Test-Path -LiteralPath $repFile) { W ('  [REPORT] saved: ' + $repFile) "Yellow" }
-        Move-FailedOutput -Dir $Out -Reason ("encoded .bk2 has flags=0x" + $flags.ToString('X8') + " instead of 0x40012") -Stamp $stamp
+        Move-FailedOutput -Dir $BuildWork -Reason $reason -Stamp $stamp
         Stop-Script 1
     }
 } else {
+    Reject-Bk2CacheHit
     W "  [FATAL] could not read the .bk2 flags - the mod cannot be verified as game-compatible." "Red"
     W ("          encoder: " + $rv + "  (v" + $rvInfo + ")") "DarkGray"
-    Move-FailedOutput -Dir $Out -Reason "could not parse the .bk2 flags"
+    Move-FailedOutput -Dir $BuildWork -Reason "could not parse the .bk2 flags"
     Stop-Script 1
 }
 
@@ -922,51 +850,27 @@ if ($Wem) {
     $WemFile = $Wem
     W "  using provided wem: $WemFile" "Green"
 } else {
-    $Wav = Join-Path $Out 'audio.wav'
-    W "  extracting BINK track -> wav..." "Yellow"
-    if (-not $binkDll) {
-        Remove-Item -LiteralPath $DepsStamp -Force -ErrorAction SilentlyContinue
-        W "  [FATAL] bink2w64.dll is required to read the BINK audio track (see [6] above)." "Red"
-        W "         Point the script at your game with -GameDir, or pass -Wem with a ready-made wem." "Red"
-        Stop-Script 1
-    }
-    & $BinkWorkExe $Bk2 $Wav
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $Wav) -or (Get-Item -LiteralPath $Wav).Length -eq 0) {
-        W "  [FATAL] audio extract failed (video has no audio track?) - pass -Wem with a ready-made wem" "Red"; Stop-Script 1
-    }
-    # A track that came out silent still produces a "valid" mod - with no sound. Say it out loud
-    # instead of shipping a silent intro (the first external report of this was "video replaced
-    # but there is no sound at all").
+    $Wav = Join-Path $BuildWork 'audio.wav'
+    W "  extracting source track $($media.Audio.index) -> stereo PCM with ffmpeg..." "Yellow"
+    Export-SourceAudio $ffmpegExe $SrcVideo $media $Wav
     $wavInfo = Get-WavInfo $Wav
-    if ($wavInfo.Ok) {
-        W ("  [i]    track: {0} Hz, {1} ch, {2}-bit, {3}s" -f $wavInfo.Rate, $wavInfo.Channels, $wavInfo.Bits, $wavInfo.Seconds) "DarkGray"
-        if ($wavInfo.Silent) {
-            W "  [WARN] the extracted track is silent (every sampled byte is zero)." "Yellow"
-            W "         The mod will install fine and play with NO sound. The usual cause is a source" "Yellow"
-            W "         whose audio never reached the .bk2 - re-encode the source with a plain stereo" "Yellow"
-            W "         AAC/MP3 track, or pass -Wem with a ready-made wem." "DarkGray"
-        }
-        if ($ffprobeExe -and $wavInfo.Seconds -gt 0) {
-            $prevEap2 = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            try {
-                $durRaw = (& $ffprobeExe -v error -show_entries format=duration -of csv=p=0 $SrcVideo 2>$null | Out-String).Trim()
-                $vidSec = 0.0
-                if ([double]::TryParse($durRaw, [ref]$vidSec) -and $vidSec -gt 1) {
-                    if ($wavInfo.Seconds -lt ($vidSec * 0.5)) {
-                        W ("  [WARN] the track is only {0:N1}s of the video's {1:N1}s - it will fall silent early." -f $wavInfo.Seconds, $vidSec) "Yellow"
-                    }
-                }
-            } catch { } finally { $ErrorActionPreference = $prevEap2 }
-        }
-    } else {
-        W "  [WARN] could not read the extracted WAV header - audio duration unknown." "Yellow"
+    if (-not $wavInfo.Ok -or $wavInfo.DataBytes -le 0 -or $wavInfo.Channels -ne 2 -or
+        $wavInfo.Rate -ne 48000 -or $wavInfo.Bits -ne 16) {
+        throw 'ffmpeg produced missing or invalid PCM audio.'
+    }
+    W ("  [i]    track: {0} Hz, {1} ch, {2}-bit, {3}s" -f $wavInfo.Rate, $wavInfo.Channels, $wavInfo.Bits, $wavInfo.Seconds) "DarkGray"
+    if ($wavInfo.Silent) {
+        W "  [WARN] the sampled parts of the source audio are silent. Check the source or pass -Wem." "Yellow"
+    }
+    if (Test-ShortAudio $wavInfo.Seconds $media.Duration) {
+        W ("  [WARN] the track is only {0:N2}s of the video's {1:N2}s - it will fall silent early." -f $wavInfo.Seconds, $media.Duration) "Yellow"
     }
     W "  converting wav -> wem (Wwise Vorbis)..." "Yellow"
-    $Wsources = Join-Path $Out 'wsources.xml'
-    $WemOutDir = Join-Path $Out 'wwise'
+    $Wsources = Join-Path $BuildWork 'wsources.xml'
+    $WemOutDir = Join-Path $BuildWork 'wwise'
     New-Item -ItemType Directory -Path $WemOutDir -Force | Out-Null
-    $xml = "<?xml version=`"1.0`" encoding=`"utf-8`"?>`n<ExternalSourcesList SchemaVersion=`"1`" Root=`"$Out`">`n  <Source Path=`"audio.wav`" Conversion=`"Vorbis Quality High`" Destination=`"audio`"/>`n</ExternalSourcesList>"
+    $escapedRoot = [Security.SecurityElement]::Escape($BuildWork)
+    $xml = "<?xml version=`"1.0`" encoding=`"utf-8`"?>`n<ExternalSourcesList SchemaVersion=`"1`" Root=`"$escapedRoot`">`n  <Source Path=`"audio.wav`" Conversion=`"Vorbis Quality High`" Destination=`"audio`"/>`n</ExternalSourcesList>"
     [System.IO.File]::WriteAllText($Wsources, $xml, (New-Object System.Text.UTF8Encoding($false)))
     # migrate upgrades the project format IN PLACE and that upgrade cannot be undone
     # (measured: a project migrated to 2026's schema 139 can no longer be opened by
@@ -974,55 +878,103 @@ if ($Wem) {
     # package's own wwise-project\ is never rewritten.
     $wprojWork = Copy-WwiseProject -Project $wproj -WorkRoot $WemOutDir
     & $ww migrate $wprojWork --quiet
+    if ($LASTEXITCODE -ne 0) { throw "Wwise migrate failed (exit $LASTEXITCODE)." }
     & $ww convert-external-source $wprojWork --platform Windows --source-file $Wsources --output $WemOutDir
     $WemFile = Join-Path $WemOutDir 'Windows\audio.wem'
-    if (-not (Test-Path -LiteralPath $WemFile)) {
+    if ($LASTEXITCODE -ne 0 -or -not (Test-WemFile $WemFile)) {
         W "  [FATAL] wem conversion failed - check Wwise logs, or pass -Wem with a ready-made wem" "Red"; Stop-Script 1
     }
     W "  [OK]   wem: $WemFile" "Green"
 }
 
-# ================= 3. package =================
+# Do not overwrite a previously working patch until the new video passes verification.
 W "" "Cyan"
-W "[3/4] Packaging patch_$Num..." "Yellow"
-& $py $MakePatchPy --wem $WemFile --v2 $Bk2 --v1 $V1 --base $Base --out $Out --num $Num
-if ($LASTEXITCODE -ne 0) { W "[FATAL] package failed" "Red"; Stop-Script 1 }
-
-# ================= 4. verify (optional full decode) =================
-# binktest.exe is our own tool, but it P/Invokes bink2w64.dll, which is commercial and
-# therefore not shipped. Both files are copied into a temp dir and run from there, so
-# neither the package folder nor the game folder is touched. No DLL = skip, not fail.
-W "" "Cyan"
-W "[4/4] Verify (full-frame decode)..." "Yellow"
+W "[3/4] Verify (full-frame decode)..." "Yellow"
 if (-not $binkDll) {
-    W "  [SKIP] no bink2w64.dll - the full-frame decode check was NOT performed (see [6] above)." "Yellow"
-    W "         The mod was built, but its video could not be verified frame by frame." "Yellow"
+    W "  [SKIP] no bink2w64.dll - the video is NOT verified frame by frame." "Yellow"
 } else {
-    & $BinkWorkTest $Bk2 3000
-    if ($LASTEXITCODE -eq 0) { W "  [OK]   decode passed" "Green" }
-    else {
-        W "  [FATAL] full-frame decode failed - the produced .bk2 is damaged." "Red"
-        W "          Refusing to ship a broken mod." "Red"
-        Move-FailedOutput -Dir $Out -Reason "binktest full-frame decode failed (exit $LASTEXITCODE)"
+    $BinkWorkDir = Join-Path $env:TEMP ("hd2_bink_" + $BuildId)
+    New-Item -ItemType Directory -Path $BinkWorkDir | Out-Null
+    Copy-Item -LiteralPath $BinkTest,$binkDll -Destination $BinkWorkDir
+    $BinkWorkTest = Join-Path $BinkWorkDir 'binktest.exe'
+    $decoded = $false
+    & $BinkWorkTest $Bk2 | ForEach-Object {
+        W $_ "DarkGray"
+        if ($_ -ceq "HD2_DECODE_OK frames=$expectedFrames total=$expectedFrames" -and $expectedFrames -gt 0) {
+            $decoded = $true
+        }
+    }
+    $decodeExit = $LASTEXITCODE
+    if ($decodeExit -ne 0 -or -not $decoded) {
+        Reject-Bk2CacheHit
+        W "  [FATAL] full-frame decode failed or incomplete. Check the decoder and binktest.exe." "Red"
+        Move-FailedOutput -Dir $BuildWork -Reason "binktest incomplete or failed (exit $decodeExit)"
         Stop-Script 1
+    }
+    W "  [OK]   decode passed" "Green"
+    if ($bk2Entry) {
+        try {
+            $verification = [ordered]@{
+                Frames=$expectedFrames
+                DecoderSHA256=(Get-ContentHash (Join-Path $BinkWorkDir 'bink2w64.dll'))
+                VerifierSHA256=(Get-ContentHash $BinkWorkTest)
+            }
+            W "[cache] verified $expectedFrames frames with DLL SHA256=$($verification.DecoderSHA256) verifier SHA256=$($verification.VerifierSHA256)" "DarkGray"
+        } catch { W "[cache] skipping bk2 cache: $($_.Exception.Message)" "Yellow" }
     }
 }
 
-# ---- clean up intermediate files (keep only the final patch + stream) ----
-foreach ($tmp in @($Bk2, $ReEnc, $ReEnc2k, (Join-Path $Out 'audio.wav'), (Join-Path $Out 'wsources.xml'))) {
-    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-}
-Remove-Item -LiteralPath (Join-Path $Out 'wwise') -Recurse -Force -ErrorAction SilentlyContinue
+W "" "Cyan"
+W "[4/4] Packaging patch_$Num..." "Yellow"
+$packDir = if ($automaticOut) { Join-Path $BuildWork 'package' } else { $Out }
+& $py $MakePatchPy --wem $WemFile --v2 $Bk2 --v1 $V1 --base $Base --out $packDir --num $Num
+if ($LASTEXITCODE -ne 0) { W "[FATAL] package failed" "Red"; Stop-Script 1 }
 
-# ================= done =================
+# Publish the whole default directory without overwriting another build.
+# A concurrent writer can take a name between the initial check and the move.
+if ($automaticOut) {
+    while ($true) {
+        if (-not (Test-Path -LiteralPath ($Out + '.zip'))) {
+            try {
+                [IO.Directory]::Move($packDir,$Out)
+                break
+            } catch [IO.IOException] {
+                if (-not (Test-Path -LiteralPath $Out)) { throw }
+            }
+        }
+        $Out = Join-Path $OutRoot "$dirName-$i"
+        $i++
+    }
+}
 $patchFile = Join-Path $Out "9ba626afa44a3aa3.patch_$Num"
 $streamFile = $patchFile + '.stream'
 $zipPath = $Out + '.zip'
 if ($Zip) {
-    Compress-Archive -Path (Join-Path $Out '*') -DestinationPath $zipPath -Force
+    $zipTemp = Join-Path (Split-Path -Parent $zipPath) ("hd2-" + $BuildId + '.zip')
+    try {
+        Compress-Archive -LiteralPath $patchFile,$streamFile -DestinationPath $zipTemp
+        [IO.File]::Move($zipTemp,$zipPath)
+    } finally {
+        if ([IO.File]::Exists($zipTemp)) { Remove-Item -LiteralPath $zipTemp -ErrorAction SilentlyContinue }
+    }
 }
-
 W "" "Cyan"
+# Give the requested package and ZIP first use of the available disk space.
+if ($pendingAdapt.Entry) { Save-VideoCache $pendingAdapt.Entry $Video $videoHash }
+if ($bk2Entry -and -not $bk2Hit -and $verification) {
+    Save-VideoCache $bk2Entry $Bk2 '' $verification
+}
+# Capacity enforcement is best effort. A control error cannot invalidate
+# a verified patch or turn a successful package operation into a failure.
+if ($cacheDir -and (Test-Path -LiteralPath (Join-Path $cacheDir 'limit-gib.txt') -PathType Leaf)) {
+    try {
+        $statsLine = & (Join-Path $Tools 'cache-control.ps1') -Action Trim
+        $stats = $statsLine -split '\|'
+        if ($stats.Count -ne 9 -or $stats[0] -cne 'HD2_CACHE_STATS') { throw 'Invalid cache statistics.' }
+        if ([long]$stats[6] -gt 0) { W "[cache] quota removed $($stats[6]) entries ($($stats[7]) bytes)" "DarkGray" }
+        if ([long]$stats[8] -gt 0) { W "[cache] skipped $($stats[8]) busy or unsafe entries" "Yellow" }
+    } catch { W "[cache] quota check skipped: $($_.Exception.Message)" "Yellow" }
+}
 W "=== done ===" "Green"
 W ("  patch : " + $patchFile) "Green"
 W ("  stream: " + $streamFile) "Green"

@@ -1,6 +1,59 @@
 # Changelog
 
-Versions follow the GitHub Releases (`v1.0.0` … `v1.3.4`). Only user-visible changes are listed.
+Only user-visible changes are listed.
+
+## v1.4.0 — 2026-12-26
+
+### 中文
+
+- 重复构建可复用 FFmpeg 预处理和 BK2 编码结果。GUI 可查看命中情况、清理缓存或设置容量上限。用 `-ForceRebuild` 刷新，或用 `-NoCache` 完全跳过缓存。
+- 修复单声道时长错误，统一音轨选择，保留分数帧率和画面比例。流式封装减少内存占用，并发构建和已有 ZIP 受到保护。
+- 通过只读部署检查对照 HD2MM 勾选状态与游戏目录中的开场补丁。新增成品回检脚本，可选逐帧解码。
+- 新增实验性征兵字幕补丁，覆盖 15 张语言表。每次只选一种语言，原版字幕设置保持不变。
+- 改善高 DPI 和小屏布局。构建和依赖检查均查找 Python 3.8 及以上的 3.x 版本。修复同时选择 Python 与 FFmpeg 时的下载问题，增加依赖完整性检查和失败回滚。
+- 参与本版的 AI 工具和模型列于 [NOTICE.md](NOTICE.md)。
+
+### English
+
+- The Windows GUI scales with the system DPI and scrolls when the available
+  desktop area is small.
+- Both the builder and the dependency checker look for Python 3.8 or later
+  in the Python 3 series, skipping incompatible candidates.
+- Selecting both Python and FFmpeg in the GUI now processes both selections.
+  The installer returns a failure status if any requested download fails.
+- The dependency installer checks for missing or empty files before replacing
+  bundled Python or FFmpeg. It keeps a backup of the old directory and attempts
+  to restore it if the switch fails.
+
+- Optionally generate a standalone recruitment subtitle patch from compatible
+  local game files. Choose any of the 15 subtitle tables in the GUI or CLI,
+  including separate regional variants of English, Spanish and Portuguese.
+  The experimental tool preserves global subtitle settings and checks for
+  conflicts with installed patches that replace the same table.
+
+- Check which intro mods are enabled in HD2MM and which patch pairs are
+  present in the game. The read-only deployment check flags potential
+  conflicts without installing or removing anything.
+
+- Check an existing patch pair directly with `tests\test-built-mod.ps1`.
+  Supply `-BinkDll` for a full decode of the packaged intro.
+
+- Repeated builds reuse FFmpeg intermediates and verified BK2 video. The GUI
+  shows both cache results, disk usage, cleanup controls, and an optional
+  size limit. Use `-ForceRebuild` to refresh or `-NoCache` to bypass the cache.
+- Select the same default audio track for adaptation and WEM conversion.
+  Convert mono sources to stereo without halving the playback duration.
+  Preserve fractional frame rates and pad scaled video to keep its aspect ratio.
+- Recheck the container, flags, and full decoded frame count even on a cache
+  hit. The GUI warns if a supplied WEM allows a build without the decoder.
+  The standalone packager also checks the new intro header before publication.
+- Stream large files through a verified staging area. Concurrent default builds
+  use separate output directories. Existing ZIPs are preserved. When specifying
+  `-Out` and `-Zip`, choose a different path if the ZIP already exists.
+- Rebuild the vanilla notice privately and keep unrelated asset files intact.
+  Explicit `-GameDir` selects that installation for the current build.
+
+- See [NOTICE.md](NOTICE.md) for the AI tools and models used on this version.
 
 ## v1.3.4 — 2026-12-19
 

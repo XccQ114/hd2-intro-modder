@@ -79,20 +79,7 @@ $DepsRoot = Get-DepsRoot -Project $ProjectRoot -Override $DepsRoot
 # These mirror the finders in build-mod.ps1, extended with the deps folder so that a
 # dependency downloaded by this script is picked up by the generator on the next run.
 
-function Find-Radvideo64Path {
-    $cmd = Get-Command radvideo64 -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    foreach ($p in @(
-            (Join-Path $ProjectRoot 'radvideo64.exe'),
-            (Join-Path $ProjectRoot 'RADVideo\radvideo64.exe'),
-            (Join-Path $ProjectRoot 'tools\radvideo64.exe'),
-            'C:\Program Files\RAD Video Tools\radvideo64.exe',
-            'C:\Program Files (x86)\RAD Video Tools\radvideo64.exe',
-            'C:\Program Files\RADVideo\radvideo64.exe',
-            'C:\Program Files (x86)\RADVideo\radvideo64.exe'
-        )) { if (Test-Path -LiteralPath $p) { return $p } }
-    return $null
-}
+. (Join-Path $PSScriptRoot 'scripts\encoder.ps1')
 
 function Find-FfmpegPath {
     $cmd = Get-Command ffmpeg -ErrorAction SilentlyContinue
@@ -116,35 +103,8 @@ function Find-FfprobePath {
     return $null
 }
 
-function Find-PythonPath {
-    foreach ($c in @('python', 'py')) {
-        $cmd = Get-Command $c -ErrorAction SilentlyContinue
-        if ($cmd) {
-            try {
-                $v = (& $c --version 2>&1 | Select-Object -First 1)
-                if ($LASTEXITCODE -eq 0 -and $v) { return $cmd.Source }
-            } catch { }
-        }
-    }
-    $candidates = @(
-        (Join-Path $DepsRoot 'python\python.exe'),
-        (Join-Path $env:LOCALAPPDATA 'Python\bin\python.exe'),
-        (Join-Path $env:LOCALAPPDATA 'Programs\Python\*\python.exe'),
-        'C:\Python*\python.exe',
-        'C:\Program Files\Python*\python.exe',
-        'C:\Program Files (x86)\Python*\python.exe'
-    )
-    foreach ($p in $candidates) {
-        $exe = Get-Item -Path $p -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($exe) {
-            try {
-                $v = (& $exe.FullName --version 2>&1 | Select-Object -First 1)
-                if ($LASTEXITCODE -eq 0 -and $v) { return $exe.FullName }
-            } catch { }
-        }
-    }
-    return $null
-}
+. (Join-Path $PSScriptRoot 'scripts\python-runtime.ps1')
+function Find-PythonPath { return Find-Hd2PythonRuntime $DepsRoot }
 
 function Find-WwiseConsolePath {
     $cmd = Get-Command WwiseConsole -ErrorAction SilentlyContinue
@@ -305,7 +265,7 @@ function Get-DepSpecs {
         },
         [PSCustomObject]@{
             id        = 'python'
-            name      = 'Python 3'
+            name      = 'Python 3.8+'
             required  = $true
             auto      = $true
             condition = 'Always required - packages the patch container'
@@ -319,7 +279,7 @@ function Get-DepSpecs {
             name      = 'ffmpeg + ffprobe'
             required  = $true
             auto      = $true
-            condition = 'Required so that any resolution works - rescales below 720p, downscales above 1440p/60fps'
+            condition = 'Probes source streams, adapts video and extracts source audio as stereo PCM'
             note      = 'Without it a low-resolution source produces a mod that shows corrupted video in game, and a high-resolution source takes so long it will not finish.'
             url       = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip'
             sources   = @(
@@ -345,7 +305,7 @@ function Get-DepSpecs {
             name      = 'bink2w64.dll (taken from your game)'
             required  = $true
             auto      = $false
-            condition = 'Required by the default flow - extracts the BINK audio track; without it the full decode check is skipped'
+            condition = 'Required for full-frame verification. With a supplied WEM, a missing decoder skips this check.'
             note      = 'Commercial DLL, not redistributed. The script reads the copy your Helldivers 2 install already has.'
             url       = ''
             sources   = @()
@@ -358,7 +318,7 @@ function Get-DepStatus {
     param($Spec)
     $path = $null
     switch ($Spec.detect) {
-        'radvideo64' { $path = Find-Radvideo64Path }
+        'radvideo64' { $path = Find-Radvideo64Path $ProjectRoot }
         'python' { $path = Find-PythonPath }
         'ffmpeg' {
             $f = Find-FfmpegPath
@@ -459,39 +419,82 @@ function Invoke-DepFetch {
 
 # ---------------------------------------------------------------- extract + install
 
-function Install-Dep {
-    param([string]$Kind, [string]$ZipPath)
-    $stage = Join-Path $DepsRoot ('_stage_' + $Kind)
-    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
-    New-Item -ItemType Directory -Path $stage -Force | Out-Null
+function Assert-DepDirectory([string]$Path) {
+    for ($dir = [IO.DirectoryInfo]::new($Path); $dir; $dir = $dir.Parent) {
+        if ($dir.Exists -and ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Linked dependency directory: $dir"
+        }
+    }
+}
+
+function Publish-DepDirectory([string]$Payload, [string]$Destination) {
+    Assert-DepDirectory $Destination
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Destination))
+    # Serialize the two renames. Keep the previous directory intact even on success.
+    $lock = [IO.FileStream]::new(($Destination + '.install.lock'), [IO.FileMode]::CreateNew,
+        [IO.FileAccess]::Write, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
     try {
-        Expand-Archive -LiteralPath $ZipPath -DestinationPath $stage -Force -ErrorAction Stop
-    } catch {
-        Write-Host ('[deps] extract failed: ' + $_.Exception.Message)
-        return $null
-    }
+        $backup = $null
+        if ([IO.Directory]::Exists($Destination)) {
+            $backup = $Destination + '.previous-' + [guid]::NewGuid().ToString('N')
+            [IO.Directory]::Move($Destination, $backup)
+        }
+        try {
+            [IO.Directory]::Move($Payload, $Destination)
+        } catch {
+            if ($backup) {
+                try { [IO.Directory]::Move($backup, $Destination) }
+                catch { throw "Restore failed. Previous dependency saved at $backup. $($_.Exception.Message)" }
+            }
+            throw
+        }
+        if ($backup) { Write-Host "[deps] previous directory saved at $backup" }
+    } finally { $lock.Dispose() }
+}
 
-    if ($Kind -eq 'ffmpeg') {
-        $exe = Get-ChildItem -LiteralPath $stage -Recurse -Filter 'ffmpeg.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $exe) { Write-Host '[deps] ffmpeg.exe not found inside the archive'; return $null }
-        $binSrc = $exe.Directory.FullName
-        $binDst = Join-Path $DepsRoot 'ffmpeg\bin'
-        if (Test-Path -LiteralPath $binDst) { Remove-Item -LiteralPath $binDst -Recurse -Force -ErrorAction SilentlyContinue }
-        New-Item -ItemType Directory -Path $binDst -Force | Out-Null
-        Copy-Item -Path (Join-Path $binSrc '*') -Destination $binDst -Recurse -Force
-        Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
-        return (Join-Path $binDst 'ffmpeg.exe')
+function Install-Dep {
+    param([ValidateSet('ffmpeg','python')][string]$Kind, [string]$ZipPath)
+    $root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DepsRoot)
+    Assert-DepDirectory $root
+    $stage = Join-Path $root ('_stage_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
+    try {
+        try {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $stage)
+        } catch {
+            Write-Host ('[deps] extract failed: ' + $_.Exception.Message)
+            return $null
+        }
+        if ($Kind -eq 'ffmpeg') {
+            $exe = Get-ChildItem -LiteralPath $stage -Recurse -Filter 'ffmpeg.exe' -File |
+                Select-Object -First 1
+            if (!$exe) { Write-Host '[deps] missing ffmpeg.exe'; return $null }
+            $payload = $exe.Directory.FullName
+            $destination = Join-Path $root 'ffmpeg\bin'
+            $required = @('ffmpeg.exe','ffprobe.exe')
+        } else {
+            $payload = $stage
+            $destination = Join-Path $root 'python'
+            $version = [version]$PythonVersion
+            $stem = 'python' + $version.Major + $version.Minor
+            $required = @('python.exe', "$stem.dll", "$stem.zip")
+        }
+        # Check the bundled layout without executing a program from the archive.
+        foreach ($name in $required) {
+            $file = [IO.FileInfo]::new((Join-Path $payload $name))
+            if (!$file.Exists -or !$file.Length -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                Write-Host "[deps] missing or invalid $name"
+                return $null
+            }
+        }
+        Publish-DepDirectory $payload $destination
+        return (Join-Path $destination $required[0])
+    } finally {
+        if ([IO.Directory]::Exists($stage)) {
+            Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
-
-    if ($Kind -eq 'python') {
-        $dst = Join-Path $DepsRoot 'python'
-        if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force -ErrorAction SilentlyContinue }
-        Move-Item -LiteralPath $stage -Destination $dst -Force
-        return (Join-Path $dst 'python.exe')
-    }
-
-    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
-    return $null
 }
 
 # ---------------------------------------------------------------- modes
@@ -530,8 +533,32 @@ function Invoke-TestSources {
     } | ConvertTo-Json -Depth 6
 }
 
-function Invoke-DownloadDeps {
+function Invoke-DownloadDeps([ref]$Succeeded) {
     $specs = Get-DepSpecs
+    # powershell.exe -File passes a comma list as one string. Native PowerShell
+    # callers can also supply a string array. Validate the whole selection first.
+    $selected = @()
+    $invalid = !$Which.Count
+    if ($invalid) { Write-Host '[deps] -Which requires at least one dependency.' }
+    foreach ($item in $Which) {
+        foreach ($part in ([string]$item).Split(',')) {
+            $id = $part.Trim()
+            $spec = $specs | Where-Object { $_.id -eq $id } | Select-Object -First 1
+            if (!$id -or !$spec -or !$spec.auto) {
+                $invalid = $true
+                if (!$id) { Write-Host '[deps] empty dependency in -Which.' }
+                elseif (!$spec) { Write-Host ('[deps] unknown dependency: ' + $id) }
+                else { Write-Host ('[deps] ' + $spec.name + ' cannot be downloaded automatically, install it manually: ' + $spec.url) }
+            } elseif ($selected.id -notcontains $spec.id) {
+                $selected += $spec
+            }
+        }
+    }
+    if ($invalid) {
+        if ($null -ne $Succeeded) { $Succeeded.Value = $false }
+        Write-Host ('[[DEPS_RESULT]]' + ([PSCustomObject]@{ depsRoot = $DepsRoot; results = @() } | ConvertTo-Json -Compress))
+        return
+    }
     $overrideMap = @{}
     if ($Source) {
         # Format: "id=url;id=url". Deliberately NOT json: Windows command-line quote
@@ -548,55 +575,63 @@ function Invoke-DownloadDeps {
         if ($overrideMap.Count -eq 0) { Write-Host '[deps] -Source had no usable id=url pairs, ignored.' }
     }
 
-    New-Item -ItemType Directory -Path $DepsRoot -Force | Out-Null
-    $downloadDir = Join-Path $DepsRoot '_download'
-    New-Item -ItemType Directory -Path $downloadDir -Force | Out-Null
+    $root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DepsRoot)
+    Assert-DepDirectory $root
+    [void][IO.Directory]::CreateDirectory($root)
+    $downloadDir = Join-Path $root ('_download_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $downloadDir -ErrorAction Stop | Out-Null
+    try { $done = @(Invoke-DepDownloads $downloadDir $overrideMap $selected) }
+    finally { Remove-Item -LiteralPath $downloadDir -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($null -ne $Succeeded) {
+        $Succeeded.Value = ($done.Count -eq $selected.Count -and $done.Count -gt 0 -and !($done | Where-Object { !$_.ok }))
+    }
+    Write-Host ('[[DEPS_RESULT]]' + ([PSCustomObject]@{ depsRoot = $DepsRoot; results = $done } | ConvertTo-Json -Depth 5 -Compress))
+}
 
-    $done = @()
-    foreach ($id in $Which) {
-        $spec = $specs | Where-Object { $_.id -eq $id } | Select-Object -First 1
-        if (-not $spec) { Write-Host ('[deps] unknown dependency: ' + $id); continue }
-        if (-not $spec.auto) {
-            Write-Host ('[deps] ' + $spec.name + ' cannot be downloaded automatically, install it manually: ' + $spec.url)
-            continue
-        }
-
-        $current = Get-DepStatus -Spec $spec
-        if ($current.installed -and -not $overrideMap.ContainsKey($id)) {
-            Write-Host ('[deps] ' + $spec.name + ' already present, skipped.')
-            $done += [PSCustomObject]@{ id = $id; ok = $true; skipped = $true; path = $current.path }
-            continue
-        }
-
-        $tryList = @()
-        if ($overrideMap.ContainsKey($id)) { $tryList += $overrideMap[$id] }
-        foreach ($u in $spec.sources) { if ($tryList -notcontains $u) { $tryList += $u } }
-
-        $zip = Join-Path $downloadDir ($id + '.zip')
-        $installed = $null
-        foreach ($u in $tryList) {
-            Write-Host ('[deps] downloading ' + $spec.name + ' from ' + $u)
-            if (Invoke-DepFetch -Url $u -Destination $zip) {
-                Write-Host ('[deps] fetched ' + [math]::Round((Get-Item -LiteralPath $zip).Length / 1MB, 1) + ' MB, extracting...')
-                $installed = Install-Dep -Kind $id -ZipPath $zip
-                if ($installed) { break }
-                Write-Host '[deps] extracted result unusable, trying next mirror.'
-            } else {
-                Write-Host '[deps] mirror unreachable or download failed, trying next mirror.'
-            }
-        }
-        Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
-        $done += [PSCustomObject]@{
-            id      = $id
-            ok      = [bool]$installed
-            skipped = $false
-            path    = $(if ($installed) { $installed } else { '' })
+function Invoke-DepDownloads($downloadDir, $overrideMap, $specs) {
+    foreach ($spec in $specs) {
+        $id = $spec.id
+        try {
+            Invoke-SingleDep $downloadDir $overrideMap $spec
+        } catch {
+            Write-Host ("[deps] $id failed: " + $_.Exception.Message)
+            [PSCustomObject]@{ id = $id; ok = $false; skipped = $false; path = '' }
         }
     }
+}
 
-    Remove-Item -LiteralPath $downloadDir -Recurse -Force -ErrorAction SilentlyContinue
+function Invoke-SingleDep($downloadDir, $overrideMap, $spec) {
+    $id = $spec.id
+    $current = Get-DepStatus -Spec $spec
+    if ($current.installed -and -not $overrideMap.ContainsKey($id)) {
+        Write-Host ('[deps] ' + $spec.name + ' already present, skipped.')
+        return [PSCustomObject]@{ id = $id; ok = $true; skipped = $true; path = $current.path }
+    }
 
-    Write-Host ('[[DEPS_RESULT]]' + ([PSCustomObject]@{ depsRoot = $DepsRoot; results = $done } | ConvertTo-Json -Depth 5 -Compress))
+    $tryList = @()
+    if ($overrideMap.ContainsKey($id)) { $tryList += $overrideMap[$id] }
+    foreach ($u in $spec.sources) { if ($tryList -notcontains $u) { $tryList += $u } }
+
+    $zip = Join-Path $downloadDir ($id + '.zip')
+    $installed = $null
+    foreach ($u in $tryList) {
+        Write-Host ('[deps] downloading ' + $spec.name + ' from ' + $u)
+        if (Invoke-DepFetch -Url $u -Destination $zip) {
+            Write-Host ('[deps] fetched ' + [math]::Round((Get-Item -LiteralPath $zip).Length / 1MB, 1) + ' MB, extracting...')
+            $installed = Install-Dep -Kind $id -ZipPath $zip
+            if ($installed) { break }
+            Write-Host '[deps] extracted result unusable, trying next mirror.'
+        } else {
+            Write-Host '[deps] mirror unreachable or download failed, trying next mirror.'
+        }
+    }
+    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+    return [PSCustomObject]@{
+        id      = $id
+        ok      = [bool]$installed
+        skipped = $false
+        path    = $(if ($installed) { $installed } else { '' })
+    }
 }
 
 # ---------------------------------------------------------------- line format
@@ -646,7 +681,12 @@ function Format-TestLines {
 
 if ($Check) { if ($Lines) { Format-CheckLines } else { Invoke-Check }; return }
 if ($TestSources) { if ($Lines) { Format-TestLines } else { Invoke-TestSources }; return }
-if ($Download) { Invoke-DownloadDeps; return }
+if ($Download) {
+    $succeeded = $false
+    Invoke-DownloadDeps ([ref]$succeeded)
+    if (!$succeeded) { exit 1 }
+    exit 0
+}
 
 Write-Host 'deps.ps1 - hd2-intro-modder dependency helper'
 Write-Host '  -Check                                          detect dependencies'

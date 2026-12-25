@@ -15,7 +15,11 @@
 #
 # How: use the base container, update the key fields, reassemble the stream as
 #      "wem + pad16 + video1 + pad16 + video2".
-import struct, os, sys, argparse
+import argparse
+import os
+import struct
+import sys
+from pathlib import Path
 
 # ---- locate package root (this file lives in <package>\src\) ----
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -25,8 +29,200 @@ KIT_ROOT   = os.path.abspath(os.path.join(SCRIPT_DIR, '..'))
 DEFAULT_V1    = os.path.join(KIT_ROOT, 'assets', '83cc35d311ee2648.stream')
 DEFAULT_BASE  = os.path.join(KIT_ROOT, 'assets', '9ba626afa44a3aa3.patch_0')
 
+COPY_BLOCK_SIZE = 1024 * 1024
+U32 = struct.Struct('<I')
+BK2_HEADER_SIZE = 0x50
+HD2_BK2_FLAGS = 0x40012
+
+
 def pad16(n):
     return (n + 15) & ~15
+
+
+def media_length(source, magic, error):
+    length = os.fstat(source.fileno()).st_size
+    if source.read(len(magic)) != magic:
+        raise ValueError(error)
+    source.seek(0)
+    return length
+
+
+def verify_video2_header(source, label):
+    header = source.read(BK2_HEADER_SIZE)
+    if len(header) < BK2_HEADER_SIZE:
+        raise ValueError(f'{label} header is too short')
+    if header[:4] != b'KB2n':
+        raise ValueError(f'{label} must be BINK2 (KB2n)')
+    frames, = U32.unpack_from(header, 0x08)
+    if frames == 0:
+        raise ValueError(f'{label} has zero frames')
+    flags, = U32.unpack_from(header, 0x24)
+    if flags != HD2_BK2_FLAGS:
+        raise ValueError(f'{label} has flags 0x{flags:08X}, expected 0x{HD2_BK2_FLAGS:X}')
+
+
+def video2_length(source):
+    length = os.fstat(source.fileno()).st_size
+    verify_video2_header(source, 'video2')
+    source.seek(0)
+    return length
+
+
+def write_checked(destination, data):
+    if destination.write(data) != len(data):
+        raise OSError(f'short write to {destination.name}')
+
+
+def copy_media(source, destination, length):
+    remaining = length
+    while remaining:
+        chunk = source.read(min(remaining, COPY_BLOCK_SIZE))
+        if not chunk:
+            raise OSError(f'input became shorter while reading: {source.name}')
+        write_checked(destination, chunk)
+        remaining -= len(chunk)
+    if source.read(1):
+        raise OSError(f'input grew while reading: {source.name}')
+
+
+def update_patch(base, fields):
+    patch = bytearray(Path(base).read_bytes())
+    for offset, value, label in fields:
+        if offset + U32.size > len(patch):
+            raise ValueError(f'base container is too short for {label} at 0x{offset:04X}')
+        if not 0 <= value <= 0xFFFFFFFF:
+            raise ValueError(f'{label} exceeds the unsigned 32-bit range: {value}')
+        old, = U32.unpack_from(patch, offset)
+        U32.pack_into(patch, offset, value)
+        print(f'  {label} 0x{offset:04X}: 0x{old:08X} -> 0x{value:08X}')
+    return patch
+
+
+def verify_patch(path, length, fields):
+    with open(path, 'rb') as patch:
+        if patch.seek(0, os.SEEK_END) != length:
+            raise ValueError('written patch has the wrong length')
+        for offset, value, label in fields:
+            patch.seek(offset)
+            if patch.read(U32.size) != U32.pack(value):
+                raise ValueError(f'written patch has the wrong {label} at 0x{offset:04X}')
+
+
+def verify_stream(path, length, v1_off, v2_off):
+    with open(path, 'rb') as stream:
+        if stream.seek(0, os.SEEK_END) != length:
+            raise ValueError('written stream has the wrong length')
+        for offset, magic in ((0, b'RIFF'), (v1_off, b'KB2n')):
+            stream.seek(offset)
+            if stream.read(len(magic)) != magic:
+                raise ValueError(f'written stream has the wrong magic at 0x{offset:X}')
+        stream.seek(v2_off)
+        verify_video2_header(stream, 'written stream video2')
+
+
+def stage_package(args, patch_path, stream_path):
+    with open(args.wem, 'rb') as wem, open(args.v1, 'rb') as v1, open(args.v2, 'rb') as v2:
+        wav_len = media_length(wem, b'RIFF', 'wem must be RIFF (Wwise vorbis)')
+        v1_len = media_length(v1, b'KB2n', 'video1 must be BINK2 (KB2n)')
+        v2_len = video2_length(v2)
+
+        v1_off = pad16(wav_len)
+        v2_off = pad16(v1_off + v1_len)
+        stream_len = v2_off + v2_len
+        print(f'wem(WAV): {wav_len} (0x{wav_len:X})')
+        print(f'video1 offset: 0x{v1_off:X}, size {v1_len}')
+        print(f'video2 offset: 0x{v2_off:X}, size {v2_len}')
+        print(f'stream: {stream_len}')
+
+        fields = [
+            (0x0104, wav_len, 'WAV size'),
+            (0x0308, wav_len, 'WAV size (copy)'),
+            *((offset, v1_off, 'video1 offset ref') for offset in (0x0130, 0x0180, 0x01D0, 0x0220, 0x0270)),
+            (0x0294, v1_len, 'video1 size'),
+            (0x02C0, v2_off, 'video2 offset'),
+            (0x02E4, v2_len, 'video2 size'),
+        ]
+        patch = update_patch(args.base, fields)
+        with open(patch_path, 'wb') as destination:
+            write_checked(destination, patch)
+        with open(stream_path, 'wb') as destination:
+            copy_media(wem, destination, wav_len)
+            write_checked(destination, bytes(v1_off - wav_len))
+            copy_media(v1, destination, v1_len)
+            write_checked(destination, bytes(v2_off - v1_off - v1_len))
+            copy_media(v2, destination, v2_len)
+
+    verify_patch(patch_path, len(patch), fields)
+    verify_stream(stream_path, stream_len, v1_off, v2_off)
+    return len(patch), stream_len
+
+
+def check_output_paths(outputs, inputs):
+    for output in outputs:
+        if output.is_dir():
+            raise ValueError(f'output path is a directory: {output}')
+        if output.exists() and any(output.samefile(source) for source in inputs):
+            raise ValueError(f'output path matches an input file: {output}')
+
+
+def replace_outputs(staged_patch, staged_stream, out_patch, out_stream, previous_patch):
+    # Only the patch needs a backup since replacing the stream commits the pair.
+    had_patch = os.path.lexists(out_patch)
+    if had_patch:
+        os.replace(out_patch, previous_patch)
+
+    patch_replaced = False
+    try:
+        os.replace(staged_patch, out_patch)
+        patch_replaced = True
+        os.replace(staged_stream, out_stream)
+    except OSError:
+        if had_patch:
+            try:
+                os.replace(previous_patch, out_patch)
+            except OSError as exc:
+                message = f'could not restore {out_patch}. Previous patch saved at {previous_patch}.'
+                raise OSError(f'{message} {exc}') from exc
+        elif patch_replaced:
+            out_patch.unlink()
+        raise
+
+    if had_patch:
+        previous_patch.unlink()
+
+
+def package(args):
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    patch_name = f'9ba626afa44a3aa3.patch_{args.num}'
+    out_patch = out / patch_name
+    out_stream = out / (patch_name + '.stream')
+
+    # The staging directory also serializes writers to the same output pair.
+    stage = out / ('.' + patch_name + '.packaging')
+    try:
+        stage.mkdir()
+    except FileExistsError:
+        raise ValueError(f'packaging directory already exists: {stage}') from None
+
+    staged_patch = stage / out_patch.name
+    staged_stream = stage / out_stream.name
+    previous_patch = stage / 'previous.patch'
+    try:
+        check_output_paths((out_patch, out_stream), (args.base, args.wem, args.v1, args.v2))
+        patch_len, stream_len = stage_package(args, staged_patch, staged_stream)
+        replace_outputs(staged_patch, staged_stream, out_patch, out_stream, previous_patch)
+    finally:
+        for staged in (staged_patch, staged_stream):
+            if staged.exists():
+                staged.unlink()
+        if not os.path.lexists(previous_patch):
+            stage.rmdir()
+
+    print(f'WROTE: {out_patch} ({patch_len})')
+    print(f'WROTE: {out_stream} ({stream_len})')
+    print('OK all checks passed')
+
 
 def main():
     ap = argparse.ArgumentParser(description='HD2 intro media pack packager')
@@ -40,8 +236,8 @@ def main():
 
     if args.wem is None or not os.path.exists(args.wem):
         print('ERROR: no wem audio provided.')
-        print('  Provide a valid wem, or build one from the video audio track:')
-        print('    1) BinkExtractAudio.exe <video.bk2> <audio.wav>  (extract BINK track to PCM WAV)')
+        print('  Provide a valid wem or build one from the source video audio track.')
+        print('    1) ffmpeg -i "source-video.mp4" -vn -c:a pcm_s16le -ar 48000 -ac 2 "audio.wav"')
         print('    2) WwiseConsole converts the WAV to wem (Vorbis).')
         sys.exit(1)
     if not os.path.exists(args.v2):    print('ERROR: v2 not found: ' + args.v2);    sys.exit(1)
@@ -54,57 +250,12 @@ def main():
         print('Hint: use --base to point at a 7-entry container.')
         sys.exit(1)
 
-    os.makedirs(args.out, exist_ok=True)
-    base_patch = open(args.base, 'rb').read()
-    wem = open(args.wem, 'rb').read()
-    v1  = open(args.v1, 'rb').read()
-    v2  = open(args.v2, 'rb').read()
+    try:
+        package(args)
+    except (OSError, ValueError) as exc:
+        print(f'ERROR: {exc}')
+        sys.exit(1)
 
-    assert wem[0:4] == b'RIFF', 'wem must be RIFF (Wwise vorbis)'
-    assert v1[0:4] == b'KB2n' and v2[0:4] == b'KB2n', 'video must be BINK2 (KB2n)'
-
-    # layout: WAV(wem) + pad16 + video1 + pad16 + video2
-    wav_len = len(wem)
-    v1_off = pad16(wav_len)
-    v2_off = pad16(v1_off + len(v1))
-    new_stream = wem + bytes(v1_off - wav_len) + v1 + bytes(v2_off - (v1_off + len(v1))) + v2
-
-    print('wem(WAV): %d (0x%X)' % (wav_len, wav_len))
-    print('video1 offset: 0x%X, size %d' % (v1_off, len(v1)))
-    print('video2 offset: 0x%X, size %d' % (v2_off, len(v2)))
-    print('stream: %d' % len(new_stream))
-
-    b = bytearray(base_patch)
-    def set32(off, val, tag):
-        old = struct.unpack_from('<I', b, off)[0]
-        struct.pack_into('<I', b, off, val)
-        print('  %s 0x%04X: 0x%08X -> 0x%08X' % (tag, off, old, val))
-    set32(0x0104, wav_len, 'WAV size')
-    set32(0x0308, wav_len, 'WAV size (copy)')
-    for off in (0x0130, 0x0180, 0x01D0, 0x0220, 0x0270):
-        set32(off, v1_off, 'video1 offset ref')
-    set32(0x0294, len(v1), 'video1 size')
-    set32(0x02C0, v2_off, 'video2 offset')
-    set32(0x02E4, len(v2), 'video2 size')
-
-    out_patch  = os.path.join(args.out, '9ba626afa44a3aa3.patch_%d' % args.num)
-    out_stream = out_patch + '.stream'
-    open(out_patch,  'wb').write(bytes(b))
-    open(out_stream, 'wb').write(new_stream)
-    print('WROTE: %s (%d)' % (out_patch,  len(b)))
-    print('WROTE: %s (%d)' % (out_stream, len(new_stream)))
-
-    # verify
-    s = open(out_stream, 'rb').read()
-    assert s[0:4] == b'RIFF'
-    assert s[v1_off:v1_off+4] == b'KB2n', 'v1 magic'
-    assert s[v2_off:v2_off+4] == b'KB2n', 'v2 magic'
-    p = open(out_patch, 'rb').read()
-    assert struct.unpack_from('<I', p, 0x02C0)[0] == v2_off
-    assert struct.unpack_from('<I', p, 0x02E4)[0] == len(v2)
-    assert struct.unpack_from('<I', p, 0x0294)[0] == len(v1)
-    assert struct.unpack_from('<I', p, 0x0104)[0] == wav_len
-    print('OK all checks passed')
 
 if __name__ == '__main__':
     main()

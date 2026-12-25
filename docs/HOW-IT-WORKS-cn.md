@@ -9,17 +9,18 @@
    │
    ├─[1] 视频编码  radvideo64.exe bink2c /V6344  ──▶  video.bk2（flags=0x40012）
    │
-   ├─[2] 音频      BinkExtractAudio.exe ──▶ audio.wav ──▶ WwiseConsole ──▶ audio.wem
+   ├─[2] 音频      FFmpeg ──▶ audio.wav ──▶ WwiseConsole ──▶ audio.wem
    │
-   └─[3] 封装      make-final-patch2.py ──▶ 9ba626afa44a3aa3.patch_0 + .patch_0.stream
+   ├─[3] 验证      binktest.exe 逐帧检查 video.bk2
+   └─[4] 封装      make-final-patch2.py ──▶ 9ba626afa44a3aa3.patch_0 + .patch_0.stream
                                               （= 可直接装进游戏 data\ 的 mod）
 ```
 
-`assets\` 下有两件固定素材：基底容器 `9ba626afa44a3aa3.patch_0`（清洗版，随包分发；原 SoundBank 数据已清零）与原版告示 `83cc35d311ee2648.stream`（**游戏数据，不随包**，首次运行时从你的游戏重建）。
+`assets\` 下有两件固定素材：基底容器 `9ba626afa44a3aa3.patch_0`（随包分发，第一个 SoundBank 的 `DATA` 区已清零，保留两个 SoundBank 的元数据）与原版告示 `83cc35d311ee2648.stream`（**游戏数据，不随包**，首次运行时从你的游戏重建）。
 
-## 二、主流程（`build-mod.ps1`，7 个阶段）
+## 二、主流程（build-mod.ps1）
 
-脚本是**编排器**，自己不碰二进制，只按顺序调用内置工具，每个阶段都有 exit 检查：
+脚本读取源媒体信息，校验 Bink 文件头和 WAV 信息，调用各阶段工具并检查返回值。
 
 | 阶段 | 触发 / 位置 | 动作 |
 |---|---|---|
@@ -27,23 +28,39 @@
 | 1. 定位 | `$Root = $PSScriptRoot` | 所有路径 `Join-Path` 相对定位（**位置无关**，包可以搬到任何地方） |
 | 2. 重建+扫描 | 先 `[0]` 再 `[1]`–`[5]` | `[0]` 在告示视频缺失时从玩家游戏里重建；随后检测内置资产 / radvideo64 / Python / 音频 / bink2w64.dll，逐项打印 `[OK]` `[MISS]` `[SKIP]` |
 | 3. 硬阻断 | `$fatal` 非空时 | 列出缺失清单 → `Stop-Script 1`（暂停后退出） |
-| 4. 编码 | `[1/4]` | 调 `encode.ps1` 出 `.bk2`，再用 `analyze-bink.ps1` 校验 flags |
+| 4. 编码 | [1/4] | 检查缓存，未命中时由 encode.ps1 生成 BK2。主脚本直接读取容器、帧数和 flags |
 | 5. 音频 | `[2/4]` | 提音轨 → wav → wem（或直接用 `-Wem` 传入的现成 wem） |
-| 6. 封装 | `[3/4]` | 调 `make-final-patch2.py` 拼出 `patch_N` + `.stream` |
-| 7. 验证+输出 | `[4/4]` | `binktest.exe` 全帧解码验证，打印产物路径，`Stop-Script 0` 暂停 |
+| 6. 验证 | [3/4] | binktest.exe 实际完成的帧数和总帧数均须与头部一致，且退出码必须为 0 |
+| 7. 封装 | [4/4] | make-final-patch2.py 写入并检查成品，按需压缩这两个文件 |
 
 > **本文不写死行号** —— 脚本每改一次行号就会漂移，写行号只会误导后来的人。要定位代码请用上表的**阶段标记**（与脚本运行时打印的 `[1/4]`…`[4/4]` 一一对应），或直接搜函数名。
 
-**关键设计**：每个结束点都走 `Stop-Script`（定义在脚本开头）—— 它先清掉 `%TEMP%\hd2_bink_work\`（暂存的 bink 工具 + 商业 DLL），再 `Read-Host` 暂停、`exit`，保证窗口不闪退、临时文件不残留。
+每个任务独占 output\work-<ID> 和解码临时目录。Stop-Script 只清理本次工作文件。失败隔离也只作用于工作目录。
+
+### 两级视频缓存
+
+- 只有需要滤镜时才查 FFmpeg 缓存。键包括源文件 SHA256、FFmpeg 和 ffprobe 的路径、版本、完整哈希，以及实际转码选项。预处理和独立音频提取都选择默认音轨，优先级相同则取流索引最小者。无音轨且提供 `-Wem` 时只映射视频。
+- NVENC 键还包含显卡和驱动信息。无法取得这些信息时跳过该级 GPU 缓存。NVENC 失败后再查 libx264 条目。
+- BK2 键使用实际送入 RAD 的文件 SHA256、编码器路径、版本、完整哈希和 `bink2c /V6344`。即使预处理重跑，只要产物字节相同就可以复用 BK2。
+- `tools\scripts\cache.ps1` 在封装及可选压缩成功后将元数据和视频流写进同一临时文件，再原子发布到 `output\.hd2-cache-v1\`。命中时将视频复制进本次工作目录并核对长度、SHA256。无效条目触发对应阶段重建。缓存写入错误会记录警告。
+- BK2 只在通过 `KB2n`、`0x40012` 和全帧解码后入库，记录帧数及当次验证程序和 DLL 的哈希。复用时重新检查文件头并用当前工具解码。失败则拒绝打包，只淘汰本次读到的条目，保留其他构建并发发布的新版本。缺 DLL 时沿用 `-Wem` 的显式跳过流程，禁用 BK2 缓存。
+- `-ForceRebuild` 跳过读取并在构建成功后刷新两级可用缓存。`-NoCache` 禁用本次读写和容量清理。两者互斥。GUI 强制重编选项在成功启动构建进程后自动取消。
+- `HD2_CACHE|L1|HIT` 等事件供界面显示。L1 为 FFmpeg，L2 为 BK2。`HIT`、`MISS`、`SKIP`、`FORCE`、`OFF`、`REJECT` 分别表示命中、未命中、无需预处理、强制重编、关闭、验证后拒绝复用。界面等到子进程输出读完再更新最终状态。
+
+### 缓存容量与清理
+
+`tools\cache-control.ps1` 只管理 `output\.hd2-cache-v1\` 第一层的有效正式记录。统计为文件逻辑长度，包含元数据头。临时文件、子目录、陌生文件及不符合格式的条目不计入受管容量。占用中、损坏或不安全的条目可能被跳过。脚本不会遍历子目录进行清理。
+
+`Stats` 查询，`Clear -Stage FFmpeg|BK2|All` 按范围清理，`SetLimit -LimitGiB N` 保存总上限并立即整理，`Trim` 重新应用已有上限。上限存放在缓存目录的 `limit-gib.txt`，整数 0–1024，默认 0 不限。按写入时间从旧到新清理，读取不改变淘汰顺序。两级共用额度，超大单项也可能被移除，临时构建空间另计。命令行输出以竖线分隔，依次为 `HD2_CACHE_STATS`、FFmpeg 数量与字节、BK2 数量与字节、上限 GiB、删除数量与字节、跳过数量。
 
 ## 三、依赖检测
 
-> **关于原版告示视频（最先执行的一步）**：`assets\83cc35d311ee2648.stream`（10.6 MB）是**游戏数据，不随包分发**。首次运行时 `build-mod.ps1` 会打印 `[0] vanilla notice video (not bundled - rebuilding from your game)`，并调用 `tools\extract-vanilla.py` 从玩家自己的 `data\bundles.*.nxa` 把它重建出来：读 `bundles.nxa`（DSAR 小压缩包）里的包索引 → 定位该包落在哪个 `bundles.NN.nxa`、什么偏移 → 按 0x20 字节 chunk 头逐块读取并解压 → 拼接还原。结果与游戏原版**逐字节相同**。文件已存在时整段跳过，不重复提取。
+> **关于原版告示视频（最先执行的一步）**：`assets\83cc35d311ee2648.stream`（10.6 MB）是**游戏数据，不随包分发**。首次运行时 `build-mod.ps1` 会打印 `[0] vanilla notice video (not bundled - rebuilding from your game)`，并调用 `tools\extract-vanilla.py` 从玩家自己的 `data\bundles.*.nxa` 把它重建出来：读 `bundles.nxa`（DSAR 小压缩包）里的包索引 → 定位该包落在哪个 `bundles.NN.nxa`、什么偏移 → 按 0x20 字节 chunk 头逐块读取并解压 → 拼接还原。结果与游戏原版**逐字节相同**。默认复用已有告示。显式传入 `-GameDir` 时，从该安装的包文件临时重建告示，保留默认告示原件。若没有包文件则在使用已有告示前给出警告。
 >
 > LZ4 解码是**内置的纯 Python 实现**（`_lz4_block_decompress`）：环境里恰好装了 `lz4` C 模块时会自动改用它加速，两者输出逐字节相同 —— 所以这一步**不需要 pip、不需要联网**。实测：纯 Python 解码 0.79 秒，C 模块 0.37 秒。
 
-### 1. 内置资产（检查 6 个文件）
-`Test-Path` 逐个检查：`base container`、`notice video`、`binktest.exe`、`BinkExtractAudio.exe`、`make-final-patch2.py`、`encode.ps1` —— 其中 notice video 缺失时会先尝试从你的游戏重建（见上）。缺失 = 包不完整（阻断）。
+### 1. 内置资产
+构建需要基底容器、告示视频、binktest.exe、make-final-patch2.py、media.ps1 和 encode.ps1。缺少告示时从本机游戏重建。
 
 ### 2. radvideo64.exe（外部，只检测不自动装）
 `Find-Radvideo64` 按序找：PATH → 包根 → `RADVideo\` → `tools\` → `C:\Program Files\RADVideo\` 与 `C:\Program Files\RAD Video Tools\`（含 x86）。
@@ -61,18 +78,18 @@
 > **为什么是两套**：`migrate` 会把工程**就地**升级到当前 Wwise 的格式，且**不可回退**。实测：2026.1.3 把 schema 132 升到 139 后，2025.1.2 报 `Some files from the project have a schema version (139) more recent than the version supported by the application (132)` 并拒绝加载；而同版本调用是空操作。因此脚本把工程**先复制到输出目录**再 `migrate`，两套内置工程各自保持格式（132 / 139）。
 
 ### 6. bink2w64.dll（商业 DLL，**不随包分发**，从玩家游戏里取）
-`Find-Hd2GameDir` + `Find-BinkDll` 按序找：
+显式传入 `-GameDir`（游戏根目录或其 `bin\` 目录）时，本次只从该安装取 DLL，不改默认路径。未指定时按以下顺序查找解码器。
 
-1. `-GameDir` 参数（游戏根目录或它的 `bin\` 目录都接受）
+1. 放在 `tools\binktest\` 下的本地 DLL
 2. `config.json` 里记住的上次结果
 3. Steam 注册表 —— `HKCU\Software\Valve\Steam` 的 `SteamPath`，或 `HKLM\SOFTWARE\WOW6432Node\Valve\Steam` 的 `InstallPath` → 该库的 `steamapps\common\Helldivers 2`
 4. `steamapps\libraryfolders.vdf` 里登记的全部库（游戏装在非默认盘时靠这条命中）
 5. `%LOCALAPPDATA%\Helldivers2ModManager\settings.json` 的 `GameDirectory`
 6. 所有固定磁盘上的常见路径（`SteamLibrary`、`Steam`、`Program Files (x86)\Steam` …）
 
-命中后：把 `binktest.exe`、`BinkExtractAudio.exe`、`bink2w64.dll` **三个文件复制到 `%TEMP%\hd2_bink_work\`**，此后所有 bink 工具调用都指向那里 —— 包目录与游戏目录都不被写入，脚本退出时该目录被删除。
+打包前把 binktest.exe 和游戏提供的 bink2w64.dll 暂存于 %TEMP%\hd2_bink_<ID>\。只读游戏目录，不分发 DLL。
 
-> **为什么需要它**：`BinkExtractAudio.exe`（把 `.bk2` 里的 BINK 音轨提成 wav）和 `binktest.exe`（全帧解码校验）都按名加载 `bink2w64.dll`。它是 RAD Game Tools / Epic Games Tools, LLC 的商业 DLL，所以本项目**不分发**。找不到时打印明确提示，并且仍可用 `-Wem` 传入现成 wem 绕过音频提取。
+> 默认流程缺 DLL 时阻断。若已提供 WEM 且告示可用，则明确标记跳过逐帧校验。可用 tools/binktest/build-binktest.ps1 重新编译解码工具。
 
 检测到的 Wwise / wproj / 游戏目录写回 `config.json`（`Save-Cfg`），下次更快。
 > `config.json` 的读取是**容错**的：缺哪个键就补默认值。早期版本直接拿 `ConvertFrom-Json` 的结果当配置对象，一旦文件里少一个键，保存新路径时就会抛 "property cannot be found on this object" —— 已修。
@@ -108,7 +125,7 @@
 - bit2 只在 RAD 标称 HDR 的 `/V` 值上出现，同时那批文件的 `+0x2C` 特征码与 `+0x34` 布局也变了 —— 更像"另一套头档位"，"HDR"是沿用了 RAD 的措辞。
 - bit4（`0x10`）在全部 `KB2*` 产物里都置位，但没有对应的 `/V` 开关，作用未知 —— 所以报告里只写"bit 4 置位/清零"，不做解释。它也是"两个不同 flags 可能解出同一段文字"的原因（例如 `0x40002` 与 `0x40012` 只有 bit4 之差）。
 
-**编码器身份**：同一个 `/V6344`，本机两支已验证编码器（RAD Video Tools **2025.05** `sha256 00df5b03a4e5…`、**2026.06** `sha256 783c15fd5b35…`）都稳定产出 `0x40012`。`encode.ps1` 会把**实际使用的 encoder 路径与版本**打印到控制台 / GUI 面板（注意：子进程输出不进 `log\build-mod-*.log` 的 transcript，所以成功路径的日志里看不到这一行；flags 不符时报告文件里有）。
+**编码器身份**：同一个 `/V6344`，本机两支已验证编码器（RAD Video Tools **2025.05** `sha256 00df5b03a4e5…`、**2026.06** `sha256 783c15fd5b35…`）都稳定产出 `0x40012`。`tools\scripts\encoder.ps1` 统一依赖检测、主脚本与独立编码入口的查找顺序。控制台显示绝对路径、版本和 SHA256 前 12 位，缓存和拒绝报告保留完整哈希。主脚本把路径和完整哈希传给 `encode.ps1`。子进程复核哈希后再调用指定程序。
 
 **`0x08040012`（bit27）：已定位为编码器版本问题（2026-11-26）**
 
@@ -124,20 +141,20 @@
 
 注意：`0x08040012` 在游戏里是否真崩**尚未实测**（我们没有在那台机器上跑游戏）。工具按保守规则一律拒绝 —— 这是设计选择，不是已验证事实。
 
-### 第 2 层：音频（`BinkExtractAudio.exe` + `WwiseConsole.exe`）
+### 第 2 层　音频（FFmpeg + WwiseConsole）
 ```
-video.bk2 ──BinkExtractAudio──▶ audio.wav（PCM，逐帧拉 BINK 音轨）
+源文件默认音轨 ──FFmpeg──▶ audio.wav（48 kHz、双声道、16 位 PCM）
 audio.wav ──WwiseConsole convert-external-source──▶ audio.wem（Vorbis）
 ```
 - 脚本动态生成 `wsources.xml`（在音频阶段由 `build-mod.ps1` 写出），指定 `Conversion="Vorbis Quality High"`。
 - 先 `migrate` 再 `convert-external-source`，产物 `Windows\audio.wem`。
-- 游戏音频 = stream 开头 WAV 区（wem），**不是** BINK 音轨，故必须先提 wem。
+- 单声道复制到左右声道。可传 -Wem 跳过音频转换。使用立体声 WAV 头解释单声道数据会导致时长减半。
 
 ### 第 3 层：容器封装（`src\make-final-patch2.py`，核心）
 
 **输入**（4 个文件）：`--wem`（音频）、`--v2`（新视频 bk2）、`--v1`（原版告示）、`--base`（基底容器）。
 
-**前置断言**：`wem` 头 = `RIFF`；`v1`/`v2` 头 = `KB2n`（BINK2 魔数），否则报错。
+**输入检查**　WEM 需包含 RIFF 标记，视频的前四字节应为 KB2n。
 
 **stream 拼装**：
 ```
@@ -156,13 +173,13 @@ stream = wem + pad16 + v1(告示) + pad16 + v2(新视频)
 | `0x02C0` | 视频2偏移 | 新视频位置 |
 | `0x02E4` | 视频2 size | 新视频大小 |
 
-**输出 + 自校验**：写出 `9ba626afa44a3aa3.patch_N` + `.patch_N.stream`，然后回读这些偏移断言（RIFF/KB2n 魔数 + 字段值），全过才打印 `OK all checks passed`。
+按 1 MiB 分块写入暂存文件，定位检查长度、魔数及补丁字段，验证通过后再替换成品。若进程被强制终止，检查隐藏的 .packaging 目录，确认旧文件是否需要恢复。
 
 ## 五、关键铁律
 
 1. **视频必须 `bink2c /V6344`**（flags=0x40012）——游戏内置 bink2w64.dll 只认此模式；`0x40010` 崩溃，改头无效。
 2. **音频走 Wwise Vorbis wem**，不是 BINK 音轨——游戏用 Wwise 引擎播 stream 开头 wem。
 3. **patch 编号 0..N 连续无空洞**——有空洞游戏不读该 mod（`--num` 默认 0）。
-4. **源视频不限分辨率**——低于 720p 会自动重压到 1280x720，超过 1440p 或 60fps 会自动降级到 2560x1440 / 60fps（两步都需要 ffmpeg）。缺 ffmpeg 时直接阻断，绝不输出游戏内花屏的成品。
+4. 低于 720p 或超过 2560×1440 的画面等比缩放并补边，帧率只在超过 60 fps 时限制。
 5. **中文/非 ASCII 路径**会卡死 radvideo64 → `encode.ps1` 强制 ASCII 中转。
 6. **不自动装商业依赖**——radvideo64 与 Wwise 只「检测 + 引导」，ffmpeg 与 Python 免安装版可在用户确认后代下载。

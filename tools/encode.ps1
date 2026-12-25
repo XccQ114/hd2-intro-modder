@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: CC-BY-NC-4.0
 # encode.ps1 - radvideo64 encode wrapper (handles non-ASCII paths + waits for the GUI encoder to finish)
 # Usage: powershell -ExecutionPolicy Bypass -File encode.ps1 -Video <source.mp4> [-Output <out.bk2>]
-#   radvideo64.exe is a GUI app: '&' returns immediately, so we poll the output file
-#   until it exists and its size stops changing, then kill the (still-open) GUI process.
+#   Track this run's own RAD process. Wait for the final file to stabilize before cleanup.
 param(
     [Parameter(Mandatory=$true)][string]$Video,
-    [string]$Output = ""
+    [string]$Output = "",
+    [string]$EncoderPath,
+    [string]$ExpectedSHA256
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,30 +14,12 @@ $ErrorActionPreference = 'Stop'
 # ---- locate package root (this file lives in <package>\tools\) ----
 $root = Split-Path -Parent $PSScriptRoot
 
-# ---- locate radvideo64.exe ----
-$rv = Get-Command radvideo64 -ErrorAction SilentlyContinue
-if (-not $rv) {
-    foreach ($rp in @(
-        (Join-Path $root 'radvideo64.exe'),
-        (Join-Path $root 'RADVideo\radvideo64.exe'),
-        # keep this in sync with build-mod.ps1 and tools\deps.ps1: both also accept a copy
-        # dropped into tools\, so leaving it out here would let the scan pass while the
-        # encode step fails.
-        (Join-Path $root 'tools\radvideo64.exe'),
-        'C:\Program Files\RAD Video Tools\radvideo64.exe',
-        'C:\Program Files (x86)\RAD Video Tools\radvideo64.exe',
-        'C:\Program Files\RADVideo\radvideo64.exe',
-        'C:\Program Files (x86)\RADVideo\radvideo64.exe'
-    )) {
-        if (Test-Path -LiteralPath $rp) { $rv = $rp; break }
-    }
-}
-if (-not $rv) {
+. (Join-Path $PSScriptRoot 'scripts\encoder.ps1')
+if (-not $EncoderPath) { $EncoderPath = Find-Radvideo64Path $root }
+if (-not $EncoderPath) {
     Write-Host "[ERROR] radvideo64.exe not found. Install RAD Video Tools, or drop radvideo64.exe into: $root" -ForegroundColor Red
     exit 1
 }
-$rvPath = if ($rv -is [System.Management.Automation.CommandInfo]) { $rv.Source } else { $rv.ToString() }
-
 # ---- check input ----
 if (-not (Test-Path -LiteralPath $Video)) {
     Write-Host ("[ERROR] input not found: " + $Video) -ForegroundColor Red
@@ -48,9 +31,12 @@ $inputFull = (Resolve-Path -LiteralPath $Video).Path
 # verified builds) is written by bink2c itself, so a "wrong flags" report is only actionable
 # when the encoder identity comes with it. Print path + file version up front - after the
 # input check, so a wrong path never shows "[OK]" before the error.
-$rvVer = ''
-try { $rvVer = [string](Get-Item -LiteralPath $rvPath).VersionInfo.FileVersion } catch { }
-Write-Host ("[OK] encoder: " + $rvPath + $(if ($rvVer) { "  (v" + $rvVer + ")" } else { "" }))
+$identity = Get-ToolIdentity $EncoderPath
+if ($ExpectedSHA256 -and $ExpectedSHA256 -ne $identity.SHA256) {
+    throw 'RAD encoder changed since the dependency check. Retry the build.'
+}
+$rvPath = $identity.Path
+Write-Host "[OK] encoder: $rvPath  (v$(Format-EncoderIdentity $identity))"
 
 # ---- output path ----
 if (-not $Output) {
@@ -74,19 +60,18 @@ function Test-Ascii([string]$s) {
 #   - .tmp exists and grows  -> encoding in progress, keep waiting (never kill yet)
 #   - final file exists + ~6s stable -> done
 # Timeout raised to 2h: large sources (4K/120fps) legitimately take 60-90 min.
-function Wait-Bk2([string]$path, [int]$timeoutSec = 7200) {
+function Wait-Bk2([string]$path, [System.Diagnostics.Process]$Encoder, [int]$timeoutSec = 7200) {
     $tmpPath = $path + '.tmp'
     $elapsed = 0
     $lastSize = -1
     $stable = 0
-    $lastTmpSize = -1
     $lastReport = -1
     while ($elapsed -lt $timeoutSec) {
         $exists = Test-Path -LiteralPath $path
         $size = if ($exists) { (Get-Item -LiteralPath $path).Length } else { 0 }
         $tmpExists = Test-Path -LiteralPath $tmpPath
         $tmpSize = if ($tmpExists) { (Get-Item -LiteralPath $tmpPath).Length } else { 0 }
-        $procAlive = [bool](Get-Process -Name 'radvideo64' -ErrorAction SilentlyContinue)
+        $procAlive = -not $Encoder.HasExited
         if ($exists -and $size -gt 0) {
             if ($size -eq $lastSize) {
                 $stable++
@@ -112,15 +97,12 @@ function Wait-Bk2([string]$path, [int]$timeoutSec = 7200) {
         Start-Sleep -Seconds 2
         $elapsed += 2
     }
-    return (Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path).Length -gt 0)
+    return $false
 }
 
 $needInputCopy = -not (Test-Ascii $inputFull)
 $needOutputCopy = -not (Test-Ascii $outputFull)
 $needTranscode = $needInputCopy -or $needOutputCopy
-
-# ---- remember which encoders were already running (never kill the user's own window) ----
-$rvBefore = @(Get-Process -Name 'radvideo64' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
 
 # ASCII-only work dir: radvideo64 hangs on non-ASCII paths, and %TEMP% itself carries the
 # user name, which is not ASCII on every machine - so fall back to the system drive.
@@ -131,15 +113,41 @@ function Get-AsciiWorkDir {
     return (Join-Path $env:SystemDrive 'hd2_encode_tmp')
 }
 
-# ---- clean stale leftovers from a previous run ----
-# bink2c writes <out>.tmp first. A left-over <out> is worse than a temp file: Wait-Bk2 below
-# treats "the final file exists and its size stops changing" as success, so an OLD video.bk2
-# would be accepted as this run's output - it could even pass the flags check in
-# build-mod.ps1 while showing the previous video. Delete both before encoding.
-foreach ($stale in @($outputFull, ($outputFull + '.tmp'))) {
-    if (Test-Path -LiteralPath $stale) {
-        Write-Host ("[INFO] removing stale file from a previous run: " + $stale) -ForegroundColor Yellow
-        Remove-Item -LiteralPath $stale -Force -ErrorAction SilentlyContinue
+# Hold one encoder slot for this Windows session and clean up only the process we started.
+function Invoke-RadEncode([string]$Source, [string]$Target) {
+    $mutex = New-Object System.Threading.Mutex($false, 'Local\HD2IntroModder_RAD')
+    $owned = $false
+    $encoder = $null
+    try {
+        try { $owned = $mutex.WaitOne(0) }
+        catch [System.Threading.AbandonedMutexException] { $owned = $true }
+        if (-not $owned) { throw 'Another build is using the RAD encoder. Retry when it finishes.' }
+        if (Get-Process -Name radvideo64 -ErrorAction SilentlyContinue) {
+            throw 'RAD Video Tools is already running. Close it or wait for the current encode before retrying.'
+        }
+        # Never accept stale output after a failed overwrite, or delete the input itself.
+        foreach ($stale in @($outputFull, ($outputFull + '.tmp'))) {
+            if ([IO.Path]::GetFullPath($stale) -eq $inputFull) { throw 'Output would overwrite the source.' }
+        }
+        foreach ($stale in @($outputFull, ($outputFull + '.tmp'))) {
+            if (Test-Path -LiteralPath $stale -PathType Leaf) { Remove-Item -LiteralPath $stale -Force }
+        }
+        $argsLine = 'bink2c "{0}" "{1}" {2}' -f $Source, $Target, $RadSwitch
+        $encoder = Start-Process -FilePath $rvPath -ArgumentList $argsLine -WindowStyle Hidden -PassThru
+        return Wait-Bk2 $Target $encoder
+    } finally {
+        if ($encoder) {
+            try {
+                if (-not $encoder.HasExited) {
+                    $encoder.Kill()
+                    [void]$encoder.WaitForExit(3000)
+                }
+            } catch [System.InvalidOperationException] {
+                # The GUI exited between HasExited and Kill.
+            } finally { $encoder.Dispose() }
+        }
+        if ($owned) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
     }
 }
 
@@ -149,44 +157,31 @@ if (-not $needTranscode) {
     Write-Host "[OK] ASCII paths, encoding directly."
     Write-Host ("     in:  " + $inputFull)
     Write-Host ("     out: " + $outputFull)
-    Write-Host "  calling radvideo64.exe (GUI window pops up; it compresses on its own)..."
+    Write-Host "  calling radvideo64.exe..."
     # /V6344 = 200 (Bink 2 + Bink Audio 2) + 6144 (4 slices). Measured on this project:
     # dropping the switch writes 0x40010, which the game decodes into a crash; 3 slices
     # writes 0x40011 and 8 slices 0x40013 - only 4 slices gives the required 0x40012.
-    & $rvPath bink2c $inputFull $outputFull /V6344
-    $ok = Wait-Bk2 $outputFull
+    $ok = Invoke-RadEncode $inputFull $outputFull
 } else {
     Write-Host "[INFO] non-ASCII path detected, copying to ASCII temp dir first."
     $tmpDir = Get-AsciiWorkDir
     if (-not (Test-Path -LiteralPath $tmpDir)) { New-Item -ItemType Directory -Path $tmpDir | Out-Null }
     Write-Host ("     work dir: " + $tmpDir)
-    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $stamp = [guid]::NewGuid().ToString('N')
     $tmpIn  = Join-Path $tmpDir ("in_"  + $stamp + [System.IO.Path]::GetExtension($inputFull))
     $tmpOut = Join-Path $tmpDir ("out_" + $stamp + '.bk2')
-    Copy-Item -LiteralPath $inputFull -Destination $tmpIn -Force
-    Write-Host ("     tmp in:  " + $tmpIn)
-    Write-Host ("     tmp out: " + $tmpOut)
-    Write-Host "  calling radvideo64.exe (GUI window pops up; it compresses on its own)..."
-    & $rvPath bink2c $tmpIn $tmpOut /V6344
-    $ok = Wait-Bk2 $tmpOut
-    if ($ok) {
-        $outDir = Split-Path $outputFull -Parent
-        if ($outDir -and -not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
-        Copy-Item -LiteralPath $tmpOut -Destination $outputFull -Force
-        Write-Host ("[OK] encoded, copied back: " + $outputFull)
-    } else {
-        Write-Host "[ERROR] encode failed (no output file produced)." -ForegroundColor Red
+    try {
+        Copy-Item -LiteralPath $inputFull -Destination $tmpIn
+        $ok = Invoke-RadEncode $tmpIn $tmpOut
+        if ($ok) {
+            $outDir = Split-Path $outputFull -Parent
+            if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
+            Copy-Item -LiteralPath $tmpOut -Destination $outputFull -Force
+        }
+    } finally {
+        Remove-Item -LiteralPath $tmpIn,$tmpOut,($tmpOut + '.tmp') -Force -ErrorAction SilentlyContinue
     }
-    Remove-Item -LiteralPath $tmpIn -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
 }
-
-# ---- close only the GUI encoder this run started (it does not exit on its own) ----
-# A RAD Video Tools window the user opened by hand must survive: only PIDs that appeared
-# after this run began are ours.
-Get-Process -Name 'radvideo64' -ErrorAction SilentlyContinue |
-    Where-Object { $rvBefore -notcontains $_.Id } |
-    Stop-Process -Force -ErrorAction SilentlyContinue
 
 # ---- result ----
 if ($ok -and (Test-Path -LiteralPath $outputFull) -and ((Get-Item -LiteralPath $outputFull).Length -gt 0)) {

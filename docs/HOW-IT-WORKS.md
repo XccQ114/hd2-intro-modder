@@ -9,19 +9,20 @@ your-video.mp4
    │
    ├─[1] encode   radvideo64.exe bink2c /V6344  ──▶  video.bk2 (flags=0x40012)
    │
-   ├─[2] audio    BinkExtractAudio.exe ──▶ audio.wav ──▶ WwiseConsole ──▶ audio.wem
+   ├─[2] audio    FFmpeg ──▶ audio.wav ──▶ WwiseConsole ──▶ audio.wem
    │
-   └─[3] package  make-final-patch2.py ──▶ 9ba626afa44a3aa3.patch_0 + .patch_0.stream
+   ├─[3] verify   binktest.exe checks all video frames
+   └─[4] package  make-final-patch2.py ──▶ 9ba626afa44a3aa3.patch_0 + .patch_0.stream
                                             (= installable mod for game data\)
 ```
 
-One asset is bundled in `assets\`: the base container `9ba626afa44a3aa3.patch_0` (a cleaned 7-entry skeleton).
+One asset is bundled in `assets\`: the base container `9ba626afa44a3aa3.patch_0` (seven entries, with the first SoundBank’s `DATA` section zeroed and metadata from both SoundBanks retained).
 
 The vanilla notice video `83cc35d311ee2648.stream` is **not** bundled - it is game data. `build-mod.ps1` rebuilds it from the player's own `data\bundles.*.nxa` on the first run (see §3.0).
 
-## 2. Main pipeline (`build-mod.ps1`, 7 stages)
+## 2. Main pipeline (build-mod.ps1)
 
-The script is an **orchestrator** — it never touches binary data itself; it calls the bundled tools in order, checking each stage:
+The script probes source media, reads BK2 and WAV headers, and checks the result of each tool.
 
 | Stage | Trigger / where | Action |
 |---|---|---|
@@ -29,14 +30,30 @@ The script is an **orchestrator** — it never touches binary data itself; it ca
 | 1. locate | `$Root = $PSScriptRoot` | every path is `Join-Path`-relative (location-independent - the folder can be moved anywhere) |
 | 2. rebuild + scan | `[0]`, then `[1]`-`[5]` | `[0]` rebuilds the notice video from the player's game when it is absent; then built-in assets / radvideo64 / Python / audio / bink2w64.dll are checked, printing `[OK]` `[MISS]` `[SKIP]` per item |
 | 3. block | when `$fatal` is non-empty | list what is missing → `Stop-Script 1` |
-| 4. encode | `[1/4]` | run `encode.ps1` to produce `.bk2`, verify flags via `analyze-bink.ps1` |
+| 4. encode | [1/4] | Check the cache, run encode.ps1 on a miss and read the BK2 signature, frame count and flags directly |
 | 5. audio | `[2/4]` | extract track → wav → wem (or use a `-Wem` file directly) |
-| 6. package | `[3/4]` | run `make-final-patch2.py` to build `patch_N` + `.stream` |
-| 7. verify | `[4/4]` | full-frame decode via `binktest.exe`, print output, `Stop-Script 0` |
+| 6. verify | [3/4] | Require exit code 0 and a matching decoded frame count and total |
+| 7. package | [4/4] | Write and verify both outputs, then optionally zip the pair |
 
 > **This document deliberately quotes no line numbers** - the script is edited often and stale line numbers mislead more than they help. To find code, use the **stage markers** above (they match the `[1/4]`…`[4/4]` the script prints at runtime) or search for the function name.
 
-**Key design**: every exit point goes through `Stop-Script` (defined near the top of the script) - it first deletes `%TEMP%\hd2_bink_work\` (the staged bink tools + commercial DLL), then `Read-Host` pause and `exit`, so the window never flashes away and no temp files are left behind.
+Each job gets its own output\work-<ID> and decoder directory. Cleanup and quarantine apply only to that job.
+
+### Two video cache levels
+
+- Only filtered sources use the FFmpeg cache. The key includes the source SHA256, paths, versions and full hashes of FFmpeg and ffprobe, and the actual conversion options. Preprocessing and audio extraction both prefer the default audio track, breaking ties by lowest stream index. Silent inputs with `-Wem` map video alone.
+- NVENC entries also include graphics adapter and driver information. If this information is unavailable, GPU caching is skipped. An NVENC failure leads to a separate libx264 lookup.
+- The BK2 key uses the SHA256 of the actual RAD input, the encoder path, version and full hash, and `bink2c /V6344`. Identical intermediate bytes permit reuse even after a new conversion.
+- After packaging and optional compression succeed, `tools\scripts\cache.ps1` streams metadata and media into a single temporary file for atomic publication under `output\.hd2-cache-v1\`. Reads copy into the current work directory and check length and SHA256. Invalid entries trigger a rebuild of that stage. Cache write failures produce a warning.
+- BK2 publication requires `KB2n`, `0x40012` and full decoding. The record includes the frame count and hashes of the verifier and DLL. Every hit repeats the header checks and full decoding with the current tools. Failure blocks packaging and evicts only the entry that was read, preserving any concurrent replacement. The existing `-Wem` exception for a missing DLL skips verification explicitly and disables BK2 caching.
+- `-ForceRebuild` bypasses both reads and refreshes eligible entries after successful packaging. `-NoCache` disables reads, writes and quota checks for the current run. The switches are mutually exclusive. The GUI resets the force option when the build process starts.
+- GUI events use `HD2_CACHE|L1|HIT` with L1 for FFmpeg and L2 for BK2. States include `HIT`, `MISS`, `SKIP`, `FORCE`, `OFF` and `REJECT`. A rejection supersedes the earlier hit. The GUI drains redirected output before reporting the final build result.
+
+### Cache size and cleanup
+
+`tools\cache-control.ps1` manages recognized entries directly under `output\.hd2-cache-v1\`. Sizes are logical file lengths including metadata. Staging files, subdirectories, unrelated files and invalid records are excluded. Busy, corrupt or unsafe entries can be skipped. Cleanup never descends into subdirectories.
+
+`Stats` reads usage. `Clear -Stage FFmpeg|BK2|All` selects the scope. `SetLimit -LimitGiB N` saves a shared limit and trims immediately. `Trim` reapplies it. The cache directory stores the integer limit in `limit-gib.txt`. The range is 0–1024 GiB and the default 0 is unlimited. Eviction removes the oldest writes first. Reads do not change that order. A single oversized entry can be evicted, and temporary workspace needs extra space. The pipe-delimited reply contains `HD2_CACHE_STATS`, FFmpeg count and bytes, BK2 count and bytes, limit in GiB, removed count and bytes, and skipped count.
 
 ## 3. Dependency detection
 
@@ -45,8 +62,8 @@ The script is an **orchestrator** — it never touches binary data itself; it ca
 
 LZ4 decoding is a **built-in pure-Python implementation** (`_lz4_block_decompress`); when the optional `lz4` C module happens to be installed it is used for speed instead, and both produce identical bytes - so this step needs **no pip and no network**. Measured on the 10.6 MB payload: 0.79 s pure Python, 0.37 s with the C module.
 
-### 3.1 Built-in assets (6 files checked)
-`Test-Path` checks each: `base container`, `notice video`, `binktest.exe`, `BinkExtractAudio.exe`, `make-final-patch2.py`, `encode.ps1` — the notice video is rebuilt from your own game first when it is absent (see §3.0). Missing = incomplete package (blocks).
+### 3.1 Built-in assets
+The build uses the base container, notice video, binktest.exe, make-final-patch2.py, media.ps1 and encode.ps1. Missing notice data is rebuilt from the game.
 
 ### 3.2 radvideo64.exe (external, detect-only)
 `Find-Radvideo64` searches in order: PATH → package root → `RADVideo\` → `tools\` → `C:\Program Files\RADVideo\` and `C:\Program Files\RAD Video Tools\` (plus x86).
@@ -64,18 +81,18 @@ LZ4 decoding is a **built-in pure-Python implementation** (`_lz4_block_decompres
 > **Why two**: `migrate` upgrades a project **in place** and that upgrade **cannot be reverted**. Measured: after 2026.1.3 raised schema 132 to 139, 2025.1.2 reported `Some files from the project have a schema version (139) more recent than the version supported by the application (132)` and refused to load it, while calling it with the same version is a no-op. So the script copies the project into the output folder first and migrates that copy; the two bundled projects keep their own formats (132 / 139).
 
 ### 3.6 bink2w64.dll (commercial - **not shipped**, taken from the player's game)
-`Find-Hd2GameDir` + `Find-BinkDll` search in order:
+An explicit `-GameDir` (game root or its `bin\` folder) selects only that installation for this run. Its bundles supply a temporary notice. If bundles are unavailable the build warns before using an existing notice. With no explicit directory the decoder search order is as follows.
 
-1. `-GameDir` argument (accepts the game root or its `bin\` folder)
+1. A local DLL in `tools\binktest\`
 2. the path remembered in `config.json` from a previous run
 3. the Steam registry - `SteamPath` under `HKCU\Software\Valve\Steam`, or `InstallPath` under `HKLM\SOFTWARE\WOW6432Node\Valve\Steam` → that library's `steamapps\common\Helldivers 2`
 4. every library listed in `steamapps\libraryfolders.vdf` (this is what catches a game installed on a non-default drive)
 5. `GameDirectory` in `%LOCALAPPDATA%\Helldivers2ModManager\settings.json`
 6. common paths across every fixed drive (`SteamLibrary`, `Steam`, `Program Files (x86)\Steam`, ...)
 
-On a hit: `binktest.exe`, `BinkExtractAudio.exe` and `bink2w64.dll` are **copied into `%TEMP%\hd2_bink_work\`**, and every bink tool call is directed there - so neither the package folder nor the game folder is written to, and the folder is deleted when the run ends.
+Before packaging, the script stages binktest.exe and the game decoder in %TEMP%\hd2_bink_<ID>\. The game directory stays untouched. The DLL is never bundled.
 
-> **Why it is needed**: both `BinkExtractAudio.exe` (pulls the BINK audio track out of the `.bk2`) and `binktest.exe` (full-frame decode check) load `bink2w64.dll` by name. It is a commercial RAD Game Tools / Epic Games Tools, LLC DLL, so this project does **not** redistribute it. When it cannot be found you get a clear message, and `-Wem` still lets you supply a ready-made wem to skip audio extraction entirely.
+> A missing DLL stops the default flow. With -Wem and an available notice video the build reports a skipped decode instead. Rebuild the decoder tool with tools/binktest/build-binktest.ps1.
 
 Detected Wwise / wproj / game paths are written back to `config.json` (`Save-Cfg`) to speed up the next run.
 > `config.json` is read **defensively**: any missing key falls back to a default. Earlier versions used the raw `ConvertFrom-Json` object as the config, so a file missing one key threw "property cannot be found on this object" while saving a newly detected path - fixed.
@@ -111,7 +128,7 @@ Same clip, reading `.bk2` header `+0x24`:
 - bit 2 appears only on the `/V` values RAD labels HDR, and those files also change `+0x2C` feature code and `+0x34` layout - it looks more like "another header profile" than a proven HDR flag.
 - bit 4 (`0x10`) is set on every `KB2*` output but has no matching `/V` switch, so its job is unknown - the report therefore only says "bit 4 set/clear" and explains nothing further. It is also why two different flags can decode to the same text (`0x40002` vs `0x40012` differ only in bit 4).
 
-**Encoder identity**: with the same `/V6344`, both verified builds on the maintainer machine (RAD Video Tools **2025.05**, `sha256 00df5b03a4e5…` and **2026.06**, `sha256 783c15fd5b35…`) always produce `0x40012`. `encode.ps1` prints the exact encoder path + file version to the console / GUI panel (subprocess stdout does not reach the `log\build-mod-*.log` transcript, so a successful run's log does not contain that line; a flags mismatch does, inside the report).
+**Encoder identity**: with the same `/V6344`, both verified builds on the maintainer machine (RAD Video Tools **2025.05**, `sha256 00df5b03a4e5…` and **2026.06**, `sha256 783c15fd5b35…`) always produce `0x40012`. `tools\scripts\encoder.ps1` supplies the same search order for dependency detection, builds and standalone encoding. The console shows the absolute path, version and first 12 SHA256 characters. Cache records and rejection reports retain the full hash. The build passes the path and full digest to `encode.ps1`. The child checks the digest before invoking that executable.
 
 **`0x08040012` (bit 27): traced to the encoder build (2026-11-26)**
 
@@ -127,20 +144,20 @@ Switching switches does not help on 2026.11: `/V200` → `0x08040012`, `/V2248` 
 
 Note: whether `0x08040012` actually crashes in game is **not verified** (we did not run the game on the reporter's machine). The tool refuses it as a conservative rule, not as a measured fact.
 
-### Layer 2: audio (`BinkExtractAudio.exe` + `WwiseConsole.exe`)
+### Layer 2 — audio (FFmpeg and WwiseConsole)
 ```
-video.bk2 ──BinkExtractAudio──▶ audio.wav (PCM, pulled frame-by-frame from the BINK track)
+Default source track ──FFmpeg──▶ audio.wav (48 kHz stereo 16-bit PCM)
 audio.wav ──WwiseConsole convert-external-source──▶ audio.wem (Vorbis)
 ```
 - The script writes `wsources.xml` on the fly during the audio stage, with `Conversion="Vorbis Quality High"`.
 - Runs `migrate` then `convert-external-source`; output `Windows\audio.wem`.
-- Game audio = the WAV region at the start of the stream (wem), **not** the BINK track — that is why wem must be built first.
+- Mono is duplicated into both channels. Supplying -Wem skips conversion.
 
 ### Layer 3: container packaging (`src\make-final-patch2.py`, the core)
 
 **Inputs (4 files)**: `--wem` (audio), `--v2` (new video bk2), `--v1` (vanilla notice), `--base` (base container).
 
-**Assertions**: `wem` starts with `RIFF`; `v1`/`v2` start with `KB2n` (BINK2 magic).
+**Input checks** — The WEM starts with RIFF and both videos start with KB2n.
 
 **Stream assembly**:
 ```
@@ -159,13 +176,13 @@ stream = wem + pad16 + v1(notice) + pad16 + v2(new video)
 | `0x02C0` | video2 offset | new video position |
 | `0x02E4` | video2 size | new video size |
 
-**Output + self-check**: writes `9ba626afa44a3aa3.patch_N` + `.patch_N.stream`, then re-reads and asserts those offsets (RIFF/KB2n magic + field values). Only when all pass does it print `OK all checks passed`.
+The packager writes in 1 MiB blocks, checks lengths, signatures and patch fields by seeking, then replaces the outputs. After forced termination inspect the hidden .packaging directory for old files before retrying.
 
 ## 5. Hard rules
 
 1. **Video must be `bink2c /V6344`** (flags=0x40012) — the game's bundled bink2w64.dll only accepts this mode; `0x40010` crashes, and patching the header alone does not help.
 2. **Audio is a Wwise Vorbis wem**, not the BINK track — the game plays the wem at the stream start via the Wwise engine.
 3. **Patch numbers must be 0..N with no gaps** — a gap makes the game ignore the mod (`--num` defaults to 0).
-4. **Any source resolution is accepted** — below 720p is rescaled to 1280x720, and anything above 1440p or 60fps is downscaled to 2560x1440 / 60fps (both passes need ffmpeg). Without ffmpeg the run is blocked instead of shipping a mod that shows corrupted video in game.
+4. Aspect-preserving scale and padding apply below 720p and above 2560×1440. Only rates over 60 fps are capped.
 5. **CJK/non-ASCII paths** hang radvideo64 → `encode.ps1` forces an ASCII temp-dir hop.
 6. **Commercial dependencies are never auto-installed** — radvideo64 and Wwise are detect-and-guide only; ffmpeg and the Python embeddable build can be fetched after the user confirms.
