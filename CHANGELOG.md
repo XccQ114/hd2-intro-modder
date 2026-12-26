@@ -2,6 +2,22 @@
 
 Only user-visible changes are listed.
 
+## v1.4.1
+
+### 中文
+
+- 固定 Python 和 FFmpeg 下载版本及来源，解压前校验 SHA-256。再次确认下载时可恢复中断的目录替换。
+- RAD 首次编码前先用三帧样片检查兼容性。构建时分阶段检查工作盘、输出盘和临时盘余量。
+- 征兵字幕补丁增加只读兼容性诊断，区分索引、语言表、目标行变化及补丁冲突。GUI 可导出本地脱敏报告。
+- 修复多盘环境下载目录漂移和并发构建保存配置失败的问题。
+
+### English
+
+- Pin Python and FFmpeg downloads and check SHA-256 before extraction. Retrying a download can recover an interrupted directory replacement.
+- Check RAD compatibility on three synthetic frames before encoding. Check space on work, output and temporary drives during the build.
+- Diagnose subtitle index, language table, cue changes and conflicts without writing a patch. Export a local, redacted report from the GUI.
+- Keep the confirmed download location across free space changes and protect preferences during concurrent builds.
+
 ## v1.4.0 — 2026-12-26
 
 ### 中文

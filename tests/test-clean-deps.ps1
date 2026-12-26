@@ -4,7 +4,7 @@
 param(
     [Parameter(Mandatory)][string]$Root,
     [Parameter(Mandatory)][string]$WorkDir,
-    [string]$Version = '1.4.0.0'
+    [string]$Version = '1.4.1.0'
 )
 $ErrorActionPreference = 'Stop'
 $source = (Get-Item -LiteralPath $Root).FullName
@@ -100,12 +100,20 @@ foreach ($pair in 'none','ffmpeg','ffprobe','ffmpeg ffprobe') {
     if ($status.projectRoot -ne $copy -or $status.gameDir -or !$status.wproj -or
         ($status.deps.id -join ',') -ne 'radvideo64,python,ffmpeg,wwise,binkdll' -or
         $lines.Count -ne 6 -or $lines[0] -notlike 'CHECK|*') { throw "Bad checklist for $pair" }
+    if ($lines[0] -notmatch '\|depsRoot64=([a-zA-Z0-9+/=]+)$' -or
+        [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1])) -cne $status.depsRoot) {
+        throw 'Dependency root did not round-trip'
+    }
     foreach ($dep in $status.deps) {
         $expected = $dep.id -eq 'ffmpeg' -and $present.Count -eq 2
         $auto = $dep.id -in 'python','ffmpeg'
         $pattern = "^DEP\|id=$($dep.id)\|.*\|installed=$([int]$expected)\|auto=$([int]$auto)\|"
-        if ($dep.installed -ne $expected -or $dep.auto -ne $auto -or
-            @($lines -match $pattern).Count -ne 1) { throw "Mismatch: $pair / $($dep.id)" }
+        $row = @($lines -match $pattern)
+        if ($row.Count -ne 1 -or $row[0] -notmatch '\|path64=([^|]*)\|' -or
+            [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1])) -cne $dep.path) {
+            throw "Dependency path did not round-trip: $pair / $($dep.id)"
+        }
+        if ($dep.installed -ne $expected -or $dep.auto -ne $auto) { throw "Mismatch: $pair / $($dep.id)" }
     }
 }
 if (Compare-Object $before (Get-Snapshot)) { throw 'Check wrote files' }

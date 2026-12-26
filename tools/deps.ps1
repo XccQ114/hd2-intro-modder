@@ -15,7 +15,7 @@
 #   project on the system drive, no other drive
 #                                            -> <project>\deps   (nothing to avoid)
 #
-# Every dependency carries an ordered mirror list; the first reachable one wins.
+# Auto downloads only use sources in dependencies.json and require its SHA-256.
 # Everything stays inside the deps root; the staged download is deleted afterwards.
 #
 # NOTE: keep this file pure ASCII. Windows PowerShell 5.1 reads BOM-less script files
@@ -41,7 +41,30 @@ $ProgressPreference = 'SilentlyContinue'
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 if (-not $ProjectRoot) { $ProjectRoot = $PSScriptRoot }
 
-$PythonVersion = '3.12.10'
+function Read-DepManifest([string]$Path) {
+    $manifest = [IO.File]::ReadAllText($Path) | ConvertFrom-Json
+    foreach ($id in 'python','ffmpeg') {
+        $pin = $manifest.$id
+        if ($pin.version -isnot [string] -or $pin.version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+\z' -or
+            $pin.sha256 -isnot [string] -or $pin.sha256 -notmatch '^[0-9a-f]{64}\z' -or
+            $pin.sources -isnot [array] -or !$pin.sources.Count) {
+            throw "Invalid dependency pin for $id"
+        }
+        $v = $pin.version
+        $allowed = if ($id -eq 'python') {
+            "https://www.python.org/ftp/python/$v/python-$v-embed-amd64.zip"
+            "https://mirrors.huaweicloud.com/python/$v/python-$v-embed-amd64.zip"
+        } else {
+            "https://github.com/GyanD/codexffmpeg/releases/download/$v/ffmpeg-$v-essentials_build.zip"
+        }
+        foreach ($url in $pin.sources) {
+            if ($url -isnot [string] -or $allowed -cnotcontains $url) { throw "Invalid source for $id" }
+        }
+    }
+    return $manifest
+}
+$DepManifest = Read-DepManifest (Join-Path $PSScriptRoot 'dependencies.json')
+$PythonVersion = $DepManifest.python.version
 
 # Several vendor sites answer a bare curl with 000/403 while working fine in a browser
 # (measured: audiokinetic.com fails without this, answers 202 with it), so every probe
@@ -50,29 +73,7 @@ $UserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTM
 
 # ---------------------------------------------------------------- paths
 
-function Get-DepsRoot {
-    param([string]$Project, [string]$Override)
-    if ($Override) { return $Override }
-    $projQual = $null
-    try { $projQual = Split-Path -Qualifier $Project -ErrorAction SilentlyContinue } catch { }
-    $sysDrive = $env:SystemDrive
-    if ($projQual -and ($projQual -ne $sysDrive)) {
-        # normal case: keep everything inside the project
-        return (Join-Path $Project 'deps')
-    }
-    # project sits on the system drive -> prefer another fixed drive
-    $others = @()
-    try {
-        $others = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction Stop |
-            Where-Object { $_.DeviceID -and ($_.DeviceID -ne $sysDrive) } |
-            Sort-Object -Property FreeSpace -Descending)
-    } catch { $others = @() }
-    if ($others.Count -gt 0) {
-        return (Join-Path ($others[0].DeviceID + '\') 'hd2-intro-modder-deps')
-    }
-    return (Join-Path $Project 'deps')
-}
-
+. (Join-Path $PSScriptRoot 'scripts\deps-root.ps1')
 $DepsRoot = Get-DepsRoot -Project $ProjectRoot -Override $DepsRoot
 
 # ---------------------------------------------------------------- finders
@@ -246,11 +247,6 @@ function Find-Hd2GameDirPath {
 # ---------------------------------------------------------------- dependency table
 
 function Get-DepSpecs {
-    $huaweiPy = "https://mirrors.huaweicloud.com/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
-    $orgPy = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
-    $npmPy = "https://registry.npmmirror.com/-/binary/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
-    $btbnFfmpeg = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip'
-
     return @(
         [PSCustomObject]@{
             id        = 'radvideo64'
@@ -270,8 +266,8 @@ function Get-DepSpecs {
             auto      = $true
             condition = 'Always required - packages the patch container'
             note      = 'The embeddable build is enough: the project scripts only use the standard library.'
-            url       = $orgPy
-            sources   = @($huaweiPy, $orgPy, $npmPy)
+            url       = $DepManifest.python.sources[0]
+            sources   = $DepManifest.python.sources
             detect    = 'python'
         },
         [PSCustomObject]@{
@@ -281,12 +277,8 @@ function Get-DepSpecs {
             auto      = $true
             condition = 'Probes source streams, adapts video and extracts source audio as stereo PCM'
             note      = 'Without it a low-resolution source produces a mod that shows corrupted video in game, and a high-resolution source takes so long it will not finish.'
-            url       = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip'
-            sources   = @(
-                'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip',
-                $btbnFfmpeg,
-                ('https://gh-proxy.com/' + $btbnFfmpeg)
-            )
+            url       = $DepManifest.ffmpeg.sources[0]
+            sources   = $DepManifest.ffmpeg.sources
             detect    = 'ffmpeg'
         },
         [PSCustomObject]@{
@@ -352,7 +344,7 @@ function Get-DepStatus {
 function Get-CurlExe {
     $p = Join-Path $env:SystemRoot 'System32\curl.exe'
     if (Test-Path -LiteralPath $p) { return $p }
-    return 'curl.exe'
+    throw 'Windows system curl.exe is required.'
 }
 
 function Test-UrlReachable {
@@ -370,7 +362,7 @@ function Test-UrlReachable {
         # CDN answered 202 only once revocation checking was skipped). Scoped to the
         # probe on purpose - Invoke-DepFetch keeps the strict default so a real download
         # still validates the chain.
-        $code = (& $curl -sS -L --ssl-no-revoke -o NUL -w '%{http_code}' --max-time $TimeoutSec -r 0-0 -A $UserAgent $Url 2>$null | Out-String).Trim()
+        $code = (& $curl -q -sS -L --proto '=https' --ssl-no-revoke -o NUL -w '%{http_code}' --max-time $TimeoutSec -r 0-0 -A $UserAgent $Url 2>$null | Out-String).Trim()
     } catch { $code = 'error' }
     finally { $ErrorActionPreference = $prev }
     $sw.Stop()
@@ -397,7 +389,7 @@ function Test-UrlReachable {
 function Invoke-DepFetch {
     param([string]$Url, [string]$Destination)
     $curl = Get-CurlExe
-    if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $Destination) { throw 'Download destination already exists.' }
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     $code = -1
@@ -406,7 +398,7 @@ function Invoke-DepFetch {
         # but still report real errors. Progress is echoed by the caller instead.
         # -A: the same browser UA the probe uses. Without it a mirror could answer the
         # reachability probe (which sends a UA) with 200 and then reject the real download.
-        & $curl -L --fail --retry 2 --connect-timeout 20 --max-time 3600 -sS -A $UserAgent -o $Destination $Url 2>&1 | Out-Null
+        & $curl -q --proto '=https' --proto-redir '=https' -L --fail --retry 2 --connect-timeout 20 --max-time 3600 -sS -A $UserAgent -o $Destination $Url 2>&1 | Out-Null
         $code = $LASTEXITCODE
     } catch {
         $code = -1
@@ -419,37 +411,144 @@ function Invoke-DepFetch {
 
 # ---------------------------------------------------------------- extract + install
 
+function Get-DepAttributes([string]$Path) {
+    try { $attributes = [IO.File]::GetAttributes($Path) }
+    catch [IO.FileNotFoundException] { return $null }
+    catch [IO.DirectoryNotFoundException] { return $null }
+    if ($attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked dependency path: $Path" }
+    return $attributes
+}
+
 function Assert-DepDirectory([string]$Path) {
-    for ($dir = [IO.DirectoryInfo]::new($Path); $dir; $dir = $dir.Parent) {
-        if ($dir.Exists -and ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "Linked dependency directory: $dir"
-        }
+    $dir = [IO.DirectoryInfo]::new($Path)
+    if ($dir.Parent) { Assert-DepDirectory $dir.Parent.FullName }
+    $attributes = Get-DepAttributes $dir.FullName
+    if ($null -ne $attributes -and !($attributes -band [IO.FileAttributes]::Directory)) {
+        throw "Expected dependency directory: $Path"
     }
 }
 
-function Publish-DepDirectory([string]$Payload, [string]$Destination) {
+function Assert-DepTree([string]$Path) {
+    foreach ($item in [IO.DirectoryInfo]::new($Path).GetFileSystemInfos()) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked dependency entry: $item" }
+        if ($item.Attributes -band [IO.FileAttributes]::Directory) { Assert-DepTree $item.FullName }
+    }
+}
+
+function Remove-DepScratch([string]$Root, [string]$Path) {
+    # Only the exact random directory created by this invocation, never a glob.
+    if ([IO.Path]::GetDirectoryName($Path).TrimEnd('\') -ne $Root.TrimEnd('\') -or
+        [IO.Path]::GetFileName($Path) -cnotmatch '^_(stage|download)_[0-9a-f]{32}\z') {
+        throw 'Unexpected scratch path.'
+    }
+    Assert-DepDirectory $Path
+    if ([IO.Directory]::Exists($Path)) {
+        Assert-DepTree $Path
+        Remove-Item -LiteralPath $Path -Recurse -Force
+    }
+}
+
+function Restore-DepSwitch([string]$Destination, [string]$Kind) {
+    # Caller holds the install lock. Only a nonce can come from the journal.
+    # Never accept stored paths, search for a backup, or delete a directory.
+    $pending = $Destination + '.install.pending'
+    if ($null -eq (Get-DepAttributes $pending)) { return }
+    $prefix = 'hd2-deps-v1/' + $Kind + '/'
+    $file = [IO.FileInfo]::new($pending)
+    if (!$file.Exists -or $file.Length -ne ($prefix.Length + 32) -or
+        [IO.File]::ReadAllText($pending) -cnotmatch ('^' + $prefix + '([a-f0-9]{32})\z')) {
+        throw "Invalid install journal. Preserved $pending"
+    }
+    $backup = $Destination + '.previous-' + $Matches[1]
     Assert-DepDirectory $Destination
-    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Destination))
-    # Serialize the two renames. Keep the previous directory intact even on success.
-    $lock = [IO.FileStream]::new(($Destination + '.install.lock'), [IO.FileMode]::CreateNew,
+    Assert-DepDirectory $backup
+    if (![IO.Directory]::Exists($Destination)) {
+        if (![IO.Directory]::Exists($backup)) { throw "Missing previous dependency. Preserved $pending" }
+        Assert-DepTree $backup
+        [IO.Directory]::Move($backup, $Destination)
+        Write-Host "[deps] restored previous $Kind installation."
+    }
+    # A live directory means the first rename never ran, rollback succeeded,
+    # or promotion already completed. Preserve it and any previous directory.
+    [IO.File]::Delete($pending)
+}
+
+function Publish-DepDirectory([ValidateSet('python','ffmpeg')][string]$Kind, [string]$Payload) {
+    $root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DepsRoot)
+    $relative = if ($Kind -eq 'python') { 'python' } else { 'ffmpeg\bin' }
+    $destination = Join-Path $root $relative
+    Assert-DepDirectory $destination
+    if ($Payload) {
+        $Payload = [IO.Path]::GetFullPath($Payload)
+        $prefix = $root.TrimEnd('\') + '\'
+        if (!$Payload.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
+            $Payload.Substring($prefix.Length) -cnotmatch '^_stage_[0-9a-f]{32}(\\|\z)') {
+            throw 'Unexpected dependency payload path.'
+        }
+        Assert-DepDirectory $Payload
+    }
+    if (!$Payload -and $null -eq (Get-DepAttributes ($destination + '.install.pending'))) {
+        if ([IO.Directory]::Exists($destination)) { Assert-DepTree $destination }
+        return
+    }
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
+    $lock = [IO.FileStream]::new(($destination + '.install.lock'), [IO.FileMode]::CreateNew,
         [IO.FileAccess]::Write, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
     try {
-        $backup = $null
-        if ([IO.Directory]::Exists($Destination)) {
-            $backup = $Destination + '.previous-' + [guid]::NewGuid().ToString('N')
-            [IO.Directory]::Move($Destination, $backup)
+        Restore-DepSwitch $destination $Kind
+        if ([IO.Directory]::Exists($destination)) { Assert-DepTree $destination }
+        # The only no-payload path through the lock is journal recovery.
+        if (!$Payload) { return $true }
+        if (![IO.Directory]::Exists($destination)) {
+            [IO.Directory]::Move($Payload, $destination)
+            return
         }
+        # Make a complete, flushed journal visible before the first rename.
+        # A hard stop before publication leaves only inert, unreferenced data.
+        $token = [guid]::NewGuid().ToString('N')
+        $backup = $destination + '.previous-' + $token
+        $pending = $destination + '.install.pending'
+        $temp = $pending + '-' + $token
+        $bytes = [Text.Encoding]::ASCII.GetBytes("hd2-deps-v1/$Kind/$token")
+        $journal = [IO.File]::Open($temp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         try {
-            [IO.Directory]::Move($Payload, $Destination)
+            $journal.Write($bytes, 0, $bytes.Length)
+            $journal.Flush($true)
+        } finally { $journal.Dispose() }
+        [IO.File]::Move($temp, $pending)
+        try {
+            [IO.Directory]::Move($destination, $backup)
+            [IO.Directory]::Move($Payload, $destination)
         } catch {
-            if ($backup) {
-                try { [IO.Directory]::Move($backup, $Destination) }
-                catch { throw "Restore failed. Previous dependency saved at $backup. $($_.Exception.Message)" }
-            }
+            Restore-DepSwitch $destination $Kind
             throw
         }
-        if ($backup) { Write-Host "[deps] previous directory saved at $backup" }
+        [IO.File]::Delete($pending)
+        Write-Host "[deps] previous directory saved at $backup"
     } finally { $lock.Dispose() }
+}
+
+function Expand-VerifiedDependency([string]$ZipPath, [string]$Stage, [string]$Expected) {
+    if ($Expected -notmatch '^[0-9a-f]{64}\z') { throw 'Missing or invalid SHA-256 pin.' }
+    Assert-DepDirectory ([IO.Path]::GetDirectoryName($ZipPath))
+    if ([IO.File]::GetAttributes($ZipPath) -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'Refusing linked archive.'
+    }
+    # Hash and unpack the same open handle. Do not even create the extraction
+    # directory until the digest matches the trusted local manifest.
+    $stream = [IO.File]::OpenRead($ZipPath)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $actual = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+        finally { $sha.Dispose() }
+        if ($actual -ne $Expected) { throw "SHA-256 mismatch. Expected $Expected, got $actual" }
+        $stream.Position = 0
+        Add-Type -AssemblyName System.IO.Compression
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read)
+        try { [IO.Compression.ZipFileExtensions]::ExtractToDirectory($archive, $Stage) }
+        finally { $archive.Dispose() }
+    } finally { $stream.Dispose() }
 }
 
 function Install-Dep {
@@ -457,15 +556,15 @@ function Install-Dep {
     $root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DepsRoot)
     Assert-DepDirectory $root
     $stage = Join-Path $root ('_stage_' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
+    if (Test-Path -LiteralPath $stage) { throw 'Staging directory already exists.' }
     try {
         try {
-            Add-Type -AssemblyName System.IO.Compression.FileSystem
-            [IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $stage)
+            Expand-VerifiedDependency $ZipPath $stage $DepManifest.$Kind.sha256
         } catch {
-            Write-Host ('[deps] extract failed: ' + $_.Exception.Message)
+            Write-Host ('[deps] verification or extraction failed: ' + $_.Exception.Message)
             return $null
         }
+        Assert-DepTree $stage
         if ($Kind -eq 'ffmpeg') {
             $exe = Get-ChildItem -LiteralPath $stage -Recurse -Filter 'ffmpeg.exe' -File |
                 Select-Object -First 1
@@ -488,12 +587,10 @@ function Install-Dep {
                 return $null
             }
         }
-        Publish-DepDirectory $payload $destination
+        Publish-DepDirectory $Kind $payload
         return (Join-Path $destination $required[0])
     } finally {
-        if ([IO.Directory]::Exists($stage)) {
-            Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
-        }
+        Remove-DepScratch $root $stage
     }
 }
 
@@ -554,25 +651,24 @@ function Invoke-DownloadDeps([ref]$Succeeded) {
             }
         }
     }
+    # The GUI sends id=url pairs. A preference can only reorder pinned sources.
+    $overrideMap = @{}
+    if ($Source) {
+        foreach ($pair in ($Source -split ';')) {
+            $k,$v = $pair.Trim() -split '=', 2
+            $pref = $specs | Where-Object { $_.id -eq $k -and $_.auto }
+            if (!$pref -or $overrideMap.ContainsKey($k) -or $pref.sources -cnotcontains $v) {
+                Write-Host '[deps] Invalid or unlisted download source.'
+                $invalid = $true
+                break
+            }
+            $overrideMap[$k] = $v
+        }
+    }
     if ($invalid) {
         if ($null -ne $Succeeded) { $Succeeded.Value = $false }
         Write-Host ('[[DEPS_RESULT]]' + ([PSCustomObject]@{ depsRoot = $DepsRoot; results = @() } | ConvertTo-Json -Compress))
         return
-    }
-    $overrideMap = @{}
-    if ($Source) {
-        # Format: "id=url;id=url". Deliberately NOT json: Windows command-line quote
-        # handling strips embedded double quotes, so a json payload arrives mangled
-        # whenever the GUI (or a shell) passes -Source through.
-        foreach ($pair in ($Source -split ';')) {
-            $eq = $pair.IndexOf('=')
-            if ($eq -gt 0) {
-                $k = $pair.Substring(0, $eq).Trim()
-                $v = $pair.Substring($eq + 1).Trim()
-                if ($k -and $v) { $overrideMap[$k] = $v }
-            }
-        }
-        if ($overrideMap.Count -eq 0) { Write-Host '[deps] -Source had no usable id=url pairs, ignored.' }
     }
 
     $root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DepsRoot)
@@ -581,7 +677,7 @@ function Invoke-DownloadDeps([ref]$Succeeded) {
     $downloadDir = Join-Path $root ('_download_' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $downloadDir -ErrorAction Stop | Out-Null
     try { $done = @(Invoke-DepDownloads $downloadDir $overrideMap $selected) }
-    finally { Remove-Item -LiteralPath $downloadDir -Recurse -Force -ErrorAction SilentlyContinue }
+    finally { Remove-DepScratch $root $downloadDir }
     if ($null -ne $Succeeded) {
         $Succeeded.Value = ($done.Count -eq $selected.Count -and $done.Count -gt 0 -and !($done | Where-Object { !$_.ok }))
     }
@@ -602,30 +698,34 @@ function Invoke-DepDownloads($downloadDir, $overrideMap, $specs) {
 
 function Invoke-SingleDep($downloadDir, $overrideMap, $spec) {
     $id = $spec.id
-    $current = Get-DepStatus -Spec $spec
-    if ($current.installed -and -not $overrideMap.ContainsKey($id)) {
-        Write-Host ('[deps] ' + $spec.name + ' already present, skipped.')
-        return [PSCustomObject]@{ id = $id; ok = $true; skipped = $true; path = $current.path }
+    # Explicit -Download only. Restore before detection, even if offline.
+    $recovered = Publish-DepDirectory $id
+    if ($recovered -or !$overrideMap.ContainsKey($id)) {
+        $current = Get-DepStatus -Spec $spec
+        if ($current.installed) {
+            Write-Host ('[deps] ' + $spec.name + ' already present, skipped.')
+            return [PSCustomObject]@{ id = $id; ok = $true; skipped = $true; path = $current.path }
+        }
     }
 
     $tryList = @()
     if ($overrideMap.ContainsKey($id)) { $tryList += $overrideMap[$id] }
     foreach ($u in $spec.sources) { if ($tryList -notcontains $u) { $tryList += $u } }
 
-    $zip = Join-Path $downloadDir ($id + '.zip')
     $installed = $null
     foreach ($u in $tryList) {
+        Assert-DepDirectory $downloadDir
+        $zip = Join-Path $downloadDir ($id + '-' + [guid]::NewGuid().ToString('N') + '.zip')
         Write-Host ('[deps] downloading ' + $spec.name + ' from ' + $u)
         if (Invoke-DepFetch -Url $u -Destination $zip) {
-            Write-Host ('[deps] fetched ' + [math]::Round((Get-Item -LiteralPath $zip).Length / 1MB, 1) + ' MB, extracting...')
+            Write-Host ('[deps] fetched ' + [math]::Round((Get-Item -LiteralPath $zip).Length / 1MB, 1) + ' MB, verifying SHA-256...')
             $installed = Install-Dep -Kind $id -ZipPath $zip
             if ($installed) { break }
-            Write-Host '[deps] extracted result unusable, trying next mirror.'
+            Write-Host '[deps] archive rejected.'
         } else {
             Write-Host '[deps] mirror unreachable or download failed, trying next mirror.'
         }
     }
-    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
     return [PSCustomObject]@{
         id      = $id
         ok      = [bool]$installed
@@ -637,14 +737,15 @@ function Invoke-SingleDep($downloadDir, $overrideMap, $spec) {
 # ---------------------------------------------------------------- line format
 # The GUI parses these instead of JSON: the C# compiler shipped with .NET Framework
 # 4.x targets C# 5 and has no JSON reader, and pulling in System.Web.Extensions just
-# for this would add a build dependency. Field values never contain '|', '=' or ';'.
+# for this would add a build dependency. Split each field at the first '=' only.
 
 function Format-CheckLines {
     $specs = Get-DepSpecs
     Write-Host ('CHECK|projectRoot=' + $ProjectRoot + '|depsRoot=' + $DepsRoot +
         '|pythonVersion=' + $PythonVersion +
         '|wproj=' + $(if (Find-WprojPath) { Find-WprojPath } else { '' }) +
-        '|gameDir=' + $(if (Find-Hd2GameDirPath) { Find-Hd2GameDirPath } else { '' }))
+        '|gameDir=' + $(if (Find-Hd2GameDirPath) { Find-Hd2GameDirPath } else { '' }) +
+        '|depsRoot64=' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($DepsRoot)))
     foreach ($s in $specs) {
         $st = Get-DepStatus -Spec $s
         Write-Host ('DEP|id=' + $st.id + '|name=' + $st.name +
@@ -654,6 +755,7 @@ function Format-CheckLines {
             '|note=' + $st.note +
             '|url=' + $st.url +
             '|path=' + $st.path +
+            '|path64=' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$st.path)) +
             '|sources=' + ($st.sources -join ';'))
     }
 }

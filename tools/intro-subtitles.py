@@ -4,6 +4,7 @@
 import argparse
 from bisect import bisect_right
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import io
@@ -136,6 +137,23 @@ class ArchiveEntry(NamedTuple):
     gpu_size: int
 
 
+class SubtitleError(ValueError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+@contextmanager
+def classify(code):
+    """Attach a stable failure code at the boundary that knows the operation."""
+    try:
+        yield
+    except SubtitleError:
+        raise
+    except (OSError, ValueError, struct.error, IndexError, OverflowError) as exc:
+        raise SubtitleError(code, str(exc)) from exc
+
+
 def same_bytes(data, expected_hash):
     return hashlib.sha256(data).hexdigest() == expected_hash
 
@@ -216,15 +234,19 @@ class BundleArchive:
         self.reader = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('extract-vanilla.py'))))
         self.chunks = {}
         index_path = data_dir / 'bundles.nxa'
-        require_file(index_path)
-        raw_index = index_path.read_bytes()
+        with classify('GAME_DATA'):
+            require_file(index_path)
+            raw_index = index_path.read_bytes()
         if not same_bytes(raw_index, INDEX_HASH):
-            raise ValueError(f'Unsupported game build: bundles.nxa does not match Steam build {BUILD}')
+            raise SubtitleError('INDEX_CHANGED',
+                                f'Unsupported game build: bundles.nxa does not match Steam build {BUILD}')
         index_file = io.BytesIO(raw_index)
         index = b''.join(self.unpack_chunk(index_file, i)
                          for i in range(self.reader._chunk_count(index_file)))
         package = self.reader.BundleIndex(str(data_dir))
         count = U32.unpack_from(index, self.reader.PACKAGE_COUNT_OFFSET)[0]
+        if self.reader.PACKAGE_TABLE_OFFSET + count * self.reader.PACKAGE_RECORD_SIZE > len(index):
+            raise ValueError('Bundle package index is truncated')
         for i in range(count):
             at = self.reader.PACKAGE_TABLE_OFFSET + i * self.reader.PACKAGE_RECORD_SIZE
             if self.reader._package_name(index, at) == ARCHIVE:
@@ -237,7 +259,18 @@ class BundleArchive:
 
     def unpack_chunk(self, stream, chunk):
         offset, length, compressed, method, _ = self.reader._read_chunk_header(stream, chunk)
-        data = self.reader._chunk_payload(stream, offset, compressed, method, length)
+        if method not in (self.reader.UNCOMPRESSED, self.reader.COMPRESSED):
+            raise ValueError('Unsupported bundle compression method')
+        if offset + compressed > stream.seek(0, os.SEEK_END):
+            raise ValueError('Bundle chunk exceeds its bounds')
+        if method == self.reader.UNCOMPRESSED and compressed != length:
+            raise ValueError('Bundle chunk length is inconsistent')
+        # The optional native decoder has its own exception type.
+        decode_error = getattr(self.reader.lz4_block, 'LZ4BlockError', ValueError)
+        try:
+            data = self.reader._chunk_payload(stream, offset, compressed, method, length)
+        except (decode_error, IndexError) as exc:
+            raise ValueError(f'Invalid bundle chunk: {exc}') from exc
         if len(data) != length:
             raise ValueError('Bundle chunk length is inconsistent')
         return data
@@ -246,8 +279,12 @@ class BundleArchive:
         if number not in self.chunks:
             path = self.data_dir / f'bundles.{number:02d}.nxa'
             require_file(path)
+            with path.open('rb') as stream:
+                count = self.reader._chunk_count(stream)
+                if (count + 1) * self.reader.CHUNK_HEADER_SIZE > os.fstat(stream.fileno()).st_size:
+                    raise ValueError('Bundle chunk index is truncated')
             offsets = self.reader._chunk_offsets(path)
-            if not offsets:
+            if not offsets or len(offsets) != count:
                 raise ValueError(f'Cannot read bundle index: {path}')
             self.chunks[number] = path, sorted(offsets), offsets
         return self.chunks[number]
@@ -290,13 +327,14 @@ def check_installed_patches(data_dir, spec):
                     return stream.read(count)
 
                 files = read_toc(read_at, os.fstat(stream.fileno()).st_size)
-        except (OSError, ValueError) as exc:
-            raise ValueError(f'Cannot verify installed patch {path.name}: {exc}') from exc
+        except (OSError, ValueError, struct.error) as exc:
+            raise SubtitleError('PATCH_INVALID', f'Cannot verify installed patch {path.name}: {exc}') from exc
         if any((entry.file_id, entry.type_id) == (spec.file_id, STRINGS_TYPE) for entry in files):
-            raise ValueError(f'Installed patch already changes the selected subtitle table: {path.name}')
+            raise SubtitleError('CONFLICT',
+                                f'Installed patch already changes the selected subtitle table: {path.name}')
 
 
-def read_strings(payload, spec, *, muted=False):
+def read_offsets(payload, spec):
     if len(payload) < 16:
         raise ValueError('Subtitle table header is truncated')
     header = struct.unpack_from('<4I', payload)
@@ -309,41 +347,56 @@ def read_strings(payload, spec, *, muted=False):
     if ids != tuple(sorted(set(ids))):
         raise ValueError('Subtitle table IDs are not strictly ordered')
     offsets = dict(zip(ids, struct.unpack_from(f'<{spec.row_count}I', payload, 16 + 4 * spec.row_count)))
-    rows = {}
-    for row_id, offset in offsets.items():
+    for offset in offsets.values():
         if not pool_start <= offset < len(payload):
             raise ValueError('Subtitle row offset is outside the string pool')
+    return offsets
+
+
+def read_rows(payload, offsets, *, muted=False):
+    rows = {}
+    for row_id, offset in offsets.items():
         end = payload.find(b'\0', offset)
         if end < 0:
             raise ValueError('Subtitle row is not NUL-terminated')
         if end == offset and not (muted and row_id == CUE_ID):
             raise ValueError(f'Unexpected empty subtitle row 0x{row_id:08X}')
         rows[row_id] = payload[offset:end]
-    return offsets, rows
+    return rows
 
 
 def mute_cue(payload, spec):
+    # For an unknown table, inspect only its bounded directory and target row.
+    # The cue fingerprint can refine the diagnosis, never authorize generation.
+    offsets = read_offsets(payload, spec)
+    at = offsets.get(CUE_ID)
+    if at is None:
+        raise SubtitleError('CUE_CHANGED', 'Recruitment subtitle cue is missing from the selected table')
+    end = payload.find(b'\0', at)
+    if end < 0:
+        raise ValueError('Subtitle row is not NUL-terminated')
+    if not same_bytes(memoryview(payload)[at:end], spec.cue_hash):
+        raise SubtitleError('CUE_CHANGED', 'Recruitment subtitle cue does not match the selected build')
     if not same_bytes(payload, spec.table_hash):
         raise ValueError('Subtitle table does not match the selected build fingerprint')
-    offsets, rows = read_strings(payload, spec)
-    cue = rows.get(CUE_ID)
-    if cue is None or not same_bytes(cue, spec.cue_hash):
-        raise ValueError('Recruitment subtitle cue does not match the selected build')
+    rows = read_rows(payload, offsets)
+    cue = rows[CUE_ID]
     # Some original timelines overlap or run out of order. Verify the exact
     # cue above and count complete markers without imposing a new ordering.
     if not (TIMING.match(cue) and len(TIMING.findall(cue)) == spec.spans
             == cue.count(b'{') == cue.count(b'->') == cue.count(b'}')):
-        raise ValueError('Recruitment subtitle timeline does not match the selected build')
+        raise SubtitleError('CUE_CHANGED', 'Recruitment subtitle timeline does not match the selected build')
     result = bytearray(payload)
-    at = offsets[CUE_ID]
     # The game can render unattached timecodes as literal text. Clear the entire
     # cue, keeping the byte span, original terminator, and every offset.
     result[at:at + len(cue)] = bytes(len(cue))
-    checked_offsets, checked_rows = read_strings(bytes(result), spec, muted=True)
+    result = bytes(result)
+    checked_offsets = read_offsets(result, spec)
+    checked_rows = read_rows(result, checked_offsets, muted=True)
     rows[CUE_ID] = b''
     if checked_offsets != offsets or checked_rows != rows:
         raise ValueError('Removing the recruitment cue would change another subtitle row')
-    return bytes(result)
+    return result
 
 
 def build_patch(spec, payload):
@@ -361,14 +414,21 @@ def build_patch(spec, payload):
 
 
 def prepare_patch(data_dir, spec):
-    check_installed_patches(data_dir, spec)
-    archive = BundleArchive(data_dir)
-    entries = [entry for entry in read_toc(archive.read_at, archive.length)
-               if (entry.file_id, entry.type_id) == (spec.file_id, STRINGS_TYPE)]
-    if len(entries) != 1 or entries[0].stream_size or entries[0].gpu_size:
-        raise ValueError('Cannot locate exactly one text-only subtitle resource in the vanilla archive')
-    entry = entries[0]
-    return build_patch(spec, mute_cue(archive.read_at(entry.offset, entry.size), spec))
+    with classify('GAME_DATA'):
+        check_installed_patches(data_dir, spec)
+    with classify('ARCHIVE_INVALID'):
+        archive = BundleArchive(data_dir)
+        entries = [entry for entry in read_toc(archive.read_at, archive.length)
+                   if (entry.file_id, entry.type_id) == (spec.file_id, STRINGS_TYPE)]
+        if len(entries) != 1 or entries[0].stream_size or entries[0].gpu_size:
+            raise SubtitleError('TABLE_MISSING',
+                                'Cannot locate exactly one text-only subtitle resource in the vanilla archive')
+        entry = entries[0]
+        payload = archive.read_at(entry.offset, entry.size)
+    with classify('TABLE_CHANGED'):
+        muted = mute_cue(payload, spec)
+    with classify('PATCH_INVALID'):
+        return build_patch(spec, muted)
 
 
 def write_patch(output, game, patch):
@@ -408,23 +468,33 @@ def main(argv=None):
     parser.add_argument('--language', required=True, choices=SUPPORTED)
     parser.add_argument('--out-dir', type=Path, help='new directory outside the game installation')
     parser.add_argument('--check-only', action='store_true', help='validate version and conflicts without writing')
+    parser.add_argument('--diagnose', action='store_true', help='print one path-free diagnostic record without writing')
     args = parser.parse_args(argv)
-    if not args.check_only and args.out_dir is None:
-        parser.error('--out-dir is required unless --check-only is used')
+    read_only = args.check_only or args.diagnose
+    if not read_only and args.out_dir is None:
+        parser.error('--out-dir is required unless --check-only or --diagnose is used')
+    code = 'OK'
     try:
-        game = directory_path(args.game_dir)
-        data = directory_path(game / 'data')
+        with classify('GAME_DATA'):
+            game = directory_path(args.game_dir)
+            data = directory_path(game / 'data')
         if args.out_dir is not None:
-            require_outside_game(directory_path(args.out_dir, new=True), game)
+            with classify('OUTPUT_ERROR'):
+                require_outside_game(directory_path(args.out_dir, new=True), game)
         patch = prepare_patch(data, SUPPORTED[args.language])
-        if not args.check_only:
-            write_patch(args.out_dir, game, patch)
-    except (OSError, ValueError, struct.error) as exc:
-        print(f'ERROR: {exc}', file=sys.stderr)
-        return 1
-    status = 'CHECKED' if args.check_only else 'OK'
-    print(f'HD2_INTRO_SUBTITLES|{status}|{args.language}|{PATCH_NAME}')
-    return 0
+        if not read_only:
+            with classify('OUTPUT_ERROR'):
+                write_patch(args.out_dir, game, patch)
+    except SubtitleError as exc:
+        code = exc.code
+        if not args.diagnose:
+            print(f'ERROR: [{code}] {exc}', file=sys.stderr)
+    if args.diagnose:
+        print(f'HD2_SUBTITLE_DIAG|{code}|{args.language}')
+    elif code == 'OK':
+        status = 'CHECKED' if args.check_only else 'OK'
+        print(f'HD2_INTRO_SUBTITLES|{status}|{args.language}|{PATCH_NAME}')
+    return 0 if code == 'OK' else 1
 
 
 if __name__ == '__main__':

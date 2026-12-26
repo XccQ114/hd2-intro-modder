@@ -61,6 +61,22 @@ function Test-Layout($case, $scale, $area) {
             Assert-Layout ($rect.Width -ge [Math]::Round($case.Width*$scale)-1 -and
                 $rect.Height -ge [Math]::Round($case.Height*$scale)-1) "short content $rect"
         }
+        if ($case.Name -eq 'DepsForm') {
+            $fields = [Reflection.BindingFlags]'Instance,NonPublic'
+            $parse = $type.GetMethod('ParseDepLine',[Reflection.BindingFlags]'Static,NonPublic')
+            $deps = $type.GetField('deps',$fields).GetValue($form)
+            foreach ($line in 'DEP|id=python|installed=0|auto=1|sources=primary;mirror',
+                               'DEP|id=ffmpeg|installed=0|auto=1|sources=primary',
+                               'DEP|id=wwise|installed=0|auto=0|url=manual') {
+                $deps.Add($parse.Invoke($null,@($line)))
+            }
+            $type.GetMethod('FillGrid',$fields).Invoke($form,$null)
+            $grid = $type.GetField('grid',$fields).GetValue($form)
+            $choices = $grid.Rows[0].Cells['url']
+            Assert-Layout ($choices -is [Windows.Forms.DataGridViewComboBoxCell] -and !$choices.ReadOnly -and
+                $choices.Value -eq 'primary' -and ($choices.Items -join ',') -eq 'primary,mirror') 'Mirror list not restricted'
+            Assert-Layout ($grid.Rows[1].Cells['url'].ReadOnly -and $grid.Rows[2].Cells['url'].ReadOnly) 'Editable fixed source'
+        }
         $seen = @()
         foreach ($c in $form.Controls) {
             if ($c -is [Windows.Forms.Label] -and !$c.Text) { continue }
@@ -86,6 +102,10 @@ function Test-Layout($case, $scale, $area) {
                     Assert-Layout ($label -and $width + 21*$scale -lt $c.Width) "clipped language $i"
                 }
             }
+        }
+        if ($case.Name -in 'MainForm','SubtitleForm') {
+            $exports = @($seen | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -match 'Export diagnostics' })
+            Assert-Layout ($exports.Count -eq 1 -and $exports[0].Text -match '[^\x00-\x7f]') 'Bilingual export missing'
         }
         if ($form.AutoScroll) {
             foreach ($button in $seen | Where-Object { $_ -is [Windows.Forms.Button] }) {

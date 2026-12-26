@@ -30,8 +30,8 @@ function Wait-FakeCheck {
     Assert-DeploymentUi ((Get-DialogField check).Enabled -and (Get-DialogField game).Enabled -and
         (Get-DialogField browse).Enabled) 'Controls not restored'
 }
-Assert-DeploymentUi ($assembly.GetName().Version.ToString() -eq '1.4.0.0') 'Assembly version'
-Assert-DeploymentUi ([Diagnostics.FileVersionInfo]::GetVersionInfo($path).FileVersion -eq '1.4.0.0') 'File version'
+Assert-DeploymentUi ($assembly.GetName().Version.ToString() -eq '1.4.1.0') 'Assembly version'
+Assert-DeploymentUi ([Diagnostics.FileVersionInfo]::GetVersionInfo($path).FileVersion -eq '1.4.1.0') 'File version'
 
 $root = Join-Path ([IO.Path]::GetTempPath()) ('hd2_deploy_' + [guid]::NewGuid().ToString('N'))
 $dialog = $null
@@ -117,7 +117,8 @@ exit 0
     [IO.File]::WriteAllText((Join-Path $tools 'deps.ps1'),@'
 param([switch]$Check,[switch]$Lines)
 if (!$Check -or !$Lines -or $args.Count) { throw 'Expected a read-only dependency query' }
-'DEP|id=python|installed=1|path=' + (Get-Command python -ErrorAction Stop).Source
+$python = (Get-Command python -ErrorAction Stop).Source
+'DEP|id=python|installed=1|path=lossy|path64=' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($python))
 '@)
     $cli = Join-Path $tools 'intro-subtitles.py'
     [IO.File]::WriteAllText($cli,@'
@@ -136,12 +137,21 @@ name = '9ba626afa44a3aa3.patch_1'
 (path / name).write_text(locale, encoding='ascii')
 print('HD2_INTRO_SUBTITLES|OK|' + locale + '|' + name)
 '@)
+    [IO.File]::WriteAllText((Join-Path $tools 'export-diagnostics.ps1'),@'
+param([string]$GameDir,[string]$Language)
+if ($args.Count -or $Language -cne 'zh-CN' -or $GameDir -notmatch '\[test\]') { throw 'missing arguments' }
+$dest = Join-Path $PSScriptRoot '..\output\diagnostics'
+[void][IO.Directory]::CreateDirectory($dest)
+$name = 'hd2-diagnostics-' + [guid]::NewGuid().ToString('N') + '.json'
+[IO.File]::WriteAllText((Join-Path $dest $name),'{}')
+'HD2_DIAGNOSTICS|' + $name
+'@)
     $panel = [Activator]::CreateInstance($type,$instance,$null,@($tools.PSObject.BaseObject,''),$null)
     try {
         [void]$panel.Handle
         function Get-SubtitleField([string]$Name) { return $type.GetField($Name,$instance).GetValue($panel) }
-        function Invoke-SubtitleFixture {
-            [void]$type.GetMethod('Generate',$instance).Invoke($panel,$null)
+        function Invoke-SubtitleFixture([string]$Method = "Generate") {
+            [void]$type.GetMethod($Method,$instance).Invoke($panel,$null)
             Assert-DeploymentUi ((Get-SubtitleField busy) -and !$submit.Enabled -and !$locale.Enabled -and !$field.Enabled) 'Generation busy state'
             $timer = [Diagnostics.Stopwatch]::StartNew()
             do {
@@ -153,6 +163,8 @@ print('HD2_INTRO_SUBTITLES|OK|' + locale + '|' + name)
         }
         $locale = Get-SubtitleField language
         $submit = Get-SubtitleField generate
+        $diagnose = Get-SubtitleField diagnose
+        Assert-DeploymentUi (!$diagnose.Enabled -and $diagnose.Text -match 'Export diagnostics') 'Subtitle diagnostics should require selection'
         $field = Get-SubtitleField game
         $result = Get-SubtitleField result
         Assert-DeploymentUi ($locale.SelectedIndex -eq -1 -and !$submit.Enabled) 'Default language must be unselected'
@@ -192,6 +204,11 @@ print('HD2_INTRO_SUBTITLES|OK|' + locale + '|' + name)
             $paths += $dest
         }
         Assert-DeploymentUi ([IO.Directory]::GetFileSystemEntries($folder).Length -eq 0) 'Generation modified game directory'
+        Invoke-SubtitleFixture Diagnose
+        Assert-DeploymentUi ($diagnose.Enabled -and $result.Text -match 'Diagnostics saved locally') 'Subtitle export arguments'
+        [IO.File]::WriteAllText($cli,"import sys; sys.exit('ERROR: [CUE_CHANGED] private_message')")
+        Invoke-SubtitleFixture
+        Assert-DeploymentUi ($result.Text -match 'Opening subtitle changed') 'Missing translated subtitle failure'
         $field.Text = $root
         Invoke-SubtitleFixture
         Assert-DeploymentUi ($result.Text -match 'outside the game folder') 'Output under game directory accepted'
@@ -203,6 +220,59 @@ print('HD2_INTRO_SUBTITLES|OK|' + locale + '|' + name)
         Invoke-SubtitleFixture
         Assert-DeploymentUi ($result.Text -match 'Generation failed' -and $result.Text -match 'test failure') 'Lost failure details'
     } finally { $panel.Dispose() }
+    # Preserve exactly the displayed folder through powershell.exe -File. The
+    # fixture only returns its arguments. It cannot install or download anything.
+    $project = Join-Path $root ([char]0x6d4b + [string][char]0x8bd5 + " [project] & 'sample';$" + '(Write-Output X)')
+    [void][IO.Directory]::CreateDirectory($project)
+    $probe = Join-Path $project 'check destination.ps1'
+    [IO.File]::WriteAllText($probe,@'
+param([switch]$Download,[string]$Which,[string]$Source,[string]$DepsRoot)
+if (!$Download -or $args.Count -or $Which -cne 'python,ffmpeg' -or $Source -cne 'python=a;ffmpeg=b') { exit 1 }
+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($DepsRoot))
+'@)
+    $depType = $assembly.GetType('Hd2IntroModder.DepsForm',$true)
+    $dep = [Activator]::CreateInstance($depType,$instance,$null,@($probe.PSObject.BaseObject,$project.PSObject.BaseObject),$null)
+    try {
+        $static = [Reflection.BindingFlags]'Static,NonPublic'
+        $parseDep = $depType.GetMethod('ParseDepLine',$static)
+        $pythonPath = Join-Path $project ([char]::ConvertFromUtf32(0x1F3B5) + '\python.exe')
+        $encodedPath = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pythonPath))
+        $prefix = 'DEP|id=python|installed=1|path='
+        $entry = $parseDep.Invoke($null,@($prefix + "lossy|path64=$encodedPath"))
+        Assert-DeploymentUi ($entry.Installed -and $entry.Path -ceq $pythonPath) 'Lost Unicode Python path'
+        $entry = $parseDep.Invoke($null,@($prefix + $pythonPath))
+        Assert-DeploymentUi ($entry.Path -ceq $pythonPath) 'Legacy Python path lost'
+        foreach ($bad in 'invalid!', '/w==', '') {
+            $entry = $parseDep.Invoke($null,@($prefix + "legacy|path64=$bad"))
+            Assert-DeploymentUi (!$entry.Path -and !$entry.Installed) 'Malformed encoded Python path accepted'
+        }
+        $parser = $depType.GetMethod('ParseCheckLine',$static)
+        $validate = $depType.GetMethod('ValidateDownloadRoot',$instance)
+        $dest = [IO.Path]::Combine($project,'deps')
+        $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($dest))
+        $roots = [string[]]::new(2)
+        $parser.Invoke($null,@("CHECK|depsRoot=lossy|depsRoot64=$b64",$roots))
+        Assert-DeploymentUi ($roots[0] -ceq $dest) 'Lost Unicode destination'
+        foreach ($bad in 'invalid!', '/w==', '') {
+            $parser.Invoke($null,@("CHECK|depsRoot=$dest|depsRoot64=$bad",$roots))
+            Assert-DeploymentUi (!$roots[0]) 'Malformed UTF-8 or Base64 accepted'
+        }
+        $parser.Invoke($null,@("CHECK|depsRoot=$dest",$roots))
+        Assert-DeploymentUi ($roots[0] -ceq $dest) 'Legacy path lost'
+        foreach ($bad in '', 'relative', "$dest\..\deps", ($dest + '" -Which x'), $probe, $folder) {
+            Assert-DeploymentUi (!$validate.Invoke($dep,@([string]$bad))) 'Unexpected download root accepted'
+        }
+        $confirmed = $validate.Invoke($dep,@($dest + '\'))
+        Assert-DeploymentUi ($confirmed -ceq $dest) 'First install path rejected'
+        $tail = $depType.GetMethod('DownloadArguments',$static).Invoke($null,@($confirmed,'python,ffmpeg','python=a;ffmpeg=b'))
+        $output = $depType.GetMethod('RunSync',$instance).Invoke($dep,@($tail))
+        Assert-DeploymentUi ($output.Count -eq 1 -and $output[0] -ceq $b64) 'Confirmed destination changed in transit'
+        [IO.File]::WriteAllText($dest,'occupied')
+        Assert-DeploymentUi (!$validate.Invoke($dep,@($dest))) 'Regular file accepted as a directory'
+        [IO.File]::Delete($dest)
+        [void][IO.Directory]::CreateDirectory($dest)
+        Assert-DeploymentUi ($validate.Invoke($dep,@($dest)) -ceq $dest) 'Existing directory rejected'
+    } finally { $dep.Dispose() }
     Write-Host "$script:checks deployment UI checks passed."
 } finally {
     if ($dialog) { $dialog.Dispose() }

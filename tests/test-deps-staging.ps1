@@ -10,7 +10,9 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$nul
 if ($errors) { throw $errors[0] }
 # Load just these functions. Never enter the real host probes or HTTP helper.
 $definitions = @()
-foreach ($name in 'Assert-DepDirectory','Publish-DepDirectory','Install-Dep','Invoke-DownloadDeps','Invoke-DepDownloads','Invoke-SingleDep') {
+foreach ($name in 'Read-DepManifest','Get-DepAttributes','Assert-DepDirectory','Assert-DepTree','Remove-DepScratch',
+    'Restore-DepSwitch','Publish-DepDirectory','Expand-VerifiedDependency','Install-Dep','Invoke-DownloadDeps',
+    'Invoke-DepDownloads','Invoke-SingleDep') {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $false)
@@ -18,10 +20,8 @@ foreach ($name in 'Assert-DepDirectory','Publish-DepDirectory','Install-Dep','In
     $definitions += $definition.Extent.Text
     . ([scriptblock]::Create($definition.Extent.Text))
 }
-$versionLine = $ast.Find({ param($node)
-    $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.VariablePath.UserPath -eq 'PythonVersion'
-}, $false)
-$PythonVersion = $versionLine.Right.Expression.SafeGetValue()
+$DepManifest = Read-DepManifest (Join-Path (Split-Path -Parent $scriptPath) 'dependencies.json')
+$PythonVersion = $DepManifest.python.version
 $v = [version]$PythonVersion
 $stem = 'python' + $v.Major + $v.Minor
 $work = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkDir)
@@ -56,6 +56,9 @@ function Assert-Previous($Directory) {
     }
 }
 function Assert-Rejected($Kind, $Zip) {
+    # Pin each deliberately malformed fixture so that extraction/layout
+    # validation still runs independently of the new digest gate.
+    $DepManifest.$Kind.sha256 = (Get-FileHash -LiteralPath $Zip).Hash
     if (Install-Dep $Kind $Zip) { throw "Accepted incomplete $Kind archive" }
     Assert-Previous $python
     Assert-Previous $bin
@@ -72,12 +75,15 @@ Assert-Rejected ffmpeg (New-TestZip @{'ffmpeg.exe'=''; 'ffprobe.exe'='x'})
 
 # The payload disappearing after validation forces a failure between renames.
 $failed = $false
-try { Publish-DepDirectory (Join-Path $run 'absent') $python } catch { $failed = $true }
+$absent = Join-Path $DepsRoot ('_stage_' + [guid]::NewGuid().ToString('N'))
+try { Publish-DepDirectory python $absent } catch { $failed = $true }
 if (!$failed) { throw 'Unexpected promotion of missing directory' }
 Assert-Previous $python
 
 $goodPy = New-TestZip @{'python.exe'='one'; "$stem.dll"='two'; "$stem.zip"='three'}
 $goodFF = New-TestZip @{'bundle\bin\ffmpeg.exe'='four'; 'bundle\bin\ffprobe.exe'='five'}
+$DepManifest.python.sha256 = (Get-FileHash -LiteralPath $goodPy).Hash
+$DepManifest.ffmpeg.sha256 = (Get-FileHash -LiteralPath $goodFF).Hash
 $busy = [IO.FileStream]::new(($python + '.install.lock'), [IO.FileMode]::CreateNew,
     [IO.FileAccess]::Write, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
 try {
@@ -121,7 +127,7 @@ foreach ($dst in $python, $bin) {
 Assert-Previous (Join-Path $DepsRoot '_download')
 Assert-Previous (Join-Path $DepsRoot '_stage_python')
 if (Get-ChildItem -LiteralPath $DepsRoot -Recurse -Force | Where-Object {
-    $_.Name -match '^_(stage|download)_[0-9a-f]{32}$|\.install\.lock$'
+    $_.Name -match '^_(stage|download)_[0-9a-f]{32}$|\.install\.(lock|pending.*)$'
 }) { throw 'Staging data left behind' }
 Write-Host 'PASS 7 invalid archives, rollback, lock contention, Python switch, mirror failure and fallback, backups and cleanup'
 
@@ -134,9 +140,13 @@ $entry = Join-Path $run 'offline.ps1'
 [IO.File]::Copy($goodFF, (Join-Path $run 'good-ff.zip'))
 $fake = @'
 $ErrorActionPreference = 'Stop'
+$DepManifest = @{
+    python = @{sha256=(Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'good-py.zip')).Hash}
+    ffmpeg = @{sha256=(Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'good-ff.zip')).Hash}
+}
 function Get-DepSpecs {
-    [pscustomobject]@{ id='python'; name='python'; auto=$true; sources=@('missing') }
-    [pscustomobject]@{ id='ffmpeg'; name='ffmpeg'; auto=$true; sources=@('missing') }
+    [pscustomobject]@{ id='python'; name='python'; auto=$true; sources=@('missing','good-py','throw') }
+    [pscustomobject]@{ id='ffmpeg'; name='ffmpeg'; auto=$true; sources=@('missing','good-ff') }
     [pscustomobject]@{ id='wwise'; name='wwise'; auto=$false; sources=@() }
 }
 function Get-DepStatus($Spec) {
@@ -144,12 +154,13 @@ function Get-DepStatus($Spec) {
 }
 function Invoke-DepFetch($Url, $Destination) {
     if ($Url -eq 'missing') { return $false }
+    if (!$Source.Contains('=' + $Url)) { return $false }
     if ($Url -notin 'good-py','good-ff') { throw 'Simulated fetch exception' }
     [IO.File]::Copy((Join-Path $PSScriptRoot ($Url + '.zip')), $Destination, $true)
     return $true
 }
 '@
-$body = @($ast.ParamBlock.Extent.Text, $versionLine.Extent.Text, $fake) + $definitions + $dispatch.Extent.Text
+$body = @($ast.ParamBlock.Extent.Text, "`$PythonVersion = '$PythonVersion'", $fake) + $definitions + $dispatch.Extent.Text
 [IO.File]::WriteAllLines($entry, [string[]]$body, [Text.Encoding]::UTF8)
 
 function Test-Selection($Label, [string[]]$Items, $Sources, $Expected, [int]$Code, [switch]$Process) {

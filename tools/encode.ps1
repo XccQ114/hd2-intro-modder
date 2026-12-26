@@ -6,7 +6,9 @@ param(
     [Parameter(Mandatory=$true)][string]$Video,
     [string]$Output = "",
     [string]$EncoderPath,
-    [string]$ExpectedSHA256
+    [string]$ExpectedSHA256,
+    [long]$EstimatedBk2Bytes = 0,
+    [switch]$Preflight
 )
 
 $ErrorActionPreference = 'Stop'
@@ -134,6 +136,8 @@ function Invoke-RadEncode([string]$Source, [string]$Target) {
         }
         $argsLine = 'bink2c "{0}" "{1}" {2}' -f $Source, $Target, $RadSwitch
         $encoder = Start-Process -FilePath $rvPath -ArgumentList $argsLine -WindowStyle Hidden -PassThru
+        # Bound failed smoke tests without changing the long-video timeout.
+        if ($Preflight) { return Wait-Bk2 $Target $encoder 60 }
         return Wait-Bk2 $Target $encoder
     } finally {
         if ($encoder) {
@@ -165,6 +169,12 @@ if (-not $needTranscode) {
 } else {
     Write-Host "[INFO] non-ASCII path detected, copying to ASCII temp dir first."
     $tmpDir = Get-AsciiWorkDir
+    # The ASCII staging area may be on a third drive. Even an ASCII source
+    # needs a full copy here when only the output path contains Unicode.
+    . (Join-Path $PSScriptRoot 'scripts\disk-space.ps1')
+    $copyBytes = (Get-Item -LiteralPath $inputFull).Length
+    if ($EstimatedBk2Bytes -le 0) { $EstimatedBk2Bytes = $copyBytes }
+    Assert-Hd2SpaceBudget PLAN (Get-Hd2VolumeSpace $tmpDir) ($copyBytes + $EstimatedBk2Bytes) $copyBytes
     if (-not (Test-Path -LiteralPath $tmpDir)) { New-Item -ItemType Directory -Path $tmpDir | Out-Null }
     Write-Host ("     work dir: " + $tmpDir)
     $stamp = [guid]::NewGuid().ToString('N')
@@ -176,6 +186,8 @@ if (-not $needTranscode) {
         if ($ok) {
             $outDir = Split-Path $outputFull -Parent
             if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
+            $encodedBytes = (Get-Item -LiteralPath $tmpOut).Length
+            Assert-Hd2SpaceBudget PLAN (Get-Hd2VolumeSpace $outDir) $encodedBytes $encodedBytes
             Copy-Item -LiteralPath $tmpOut -Destination $outputFull -Force
         }
     } finally {

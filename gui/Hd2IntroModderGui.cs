@@ -33,8 +33,8 @@ using System.Windows.Forms;
 // Global attributes must sit after the using directives and before the namespace.
 [assembly: System.Reflection.AssemblyTitle("hd2-intro-modder")]
 [assembly: System.Reflection.AssemblyProduct("hd2-intro-modder")]
-[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.4.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.4.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.4.1.0")]
 
 namespace Hd2IntroModder
 {
@@ -108,6 +108,8 @@ namespace Hd2IntroModder
         private Label lblCacheUsage;
         private Button btnCache;
         private Button btnDeployment;
+        private readonly Button btnDiagnostics = new Button();
+        private string radStatus = "", spaceStatus = "";
 
         private string rootDir = "";
         private string scriptPath = "";
@@ -132,7 +134,7 @@ namespace Hd2IntroModder
 
         public MainForm()
         {
-            Text = "hd2-intro-modder 1.4.0 - HD2 intro mod generator";
+            Text = "hd2-intro-modder 1.4.1 - HD2 intro mod generator";
             ClientSize = new Size(860, 640);
             MinimumSize = new Size(720, 500);
             StartPosition = FormStartPosition.CenterScreen;
@@ -288,10 +290,17 @@ namespace Hd2IntroModder
             btnCache.Click += delegate { OpenCache(); };
             Controls.Add(btnCache);
 
+            btnDiagnostics.Text = "导出脱敏报告 / Export diagnostics";
+            btnDiagnostics.SetBounds(14, 324, 276, 30);
+            btnDiagnostics.Click += delegate { ExportDiagnostics(); };
+            Controls.Add(btnDiagnostics);
+            Controls.Add(new Label { Text = "仅保存在本机 / Saved locally in output\\diagnostics",
+                AutoSize = true, Location = new Point(298, 330) });
+
             // ---------- log ----------
             txtLog = new RichTextBox();
-            txtLog.Location = new Point(14, 322);
-            txtLog.Size = new Size(832, 302);
+            txtLog.Location = new Point(14, 360);
+            txtLog.Size = new Size(832, 264);
             txtLog.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             txtLog.ReadOnly = true;
             txtLog.BackColor = Color.FromArgb(20, 20, 20);
@@ -360,7 +369,7 @@ namespace Hd2IntroModder
                 btnDeps.Enabled = false;
                 chkForceRebuild.Enabled = false;
                 btnCache.Enabled = false;
-                btnDeployment.Enabled = false;
+                btnDeployment.Enabled = btnDiagnostics.Enabled = false;
                 AppendLog("[ERROR] build-mod.ps1 not found next to the EXE.");
                 AppendLog("        exe dir: " + exeDir);
             }
@@ -385,10 +394,10 @@ namespace Hd2IntroModder
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
                 List<DepInfo> list = DepsForm.QueryDeps(depsScript);
-                if (list == null) return;
+                bool failed = list == null || list.Count == 0;
                 int missing = 0;
                 int missingAuto = 0;
-                foreach (DepInfo d in list)
+                foreach (DepInfo d in list ?? new List<DepInfo>())
                 {
                     if (!d.Installed)
                     {
@@ -400,9 +409,15 @@ namespace Hd2IntroModder
                 {
                     BeginInvoke(new Action(delegate
                     {
-                        if (missing == 0)
+                        if (failed)
+                        {
+                            btnDeps.Text = "依赖检查 (检测失败)";
+                            btnDeps.ForeColor = Color.Firebrick;
+                        }
+                        else if (missing == 0)
                         {
                             btnDeps.Text = "依赖检查 (齐全)";
+                            btnDeps.ForeColor = SystemColors.ControlText;
                         }
                         else
                         {
@@ -524,6 +539,7 @@ namespace Hd2IntroModder
             ApplyCacheEvent("L1", "等待");
             ApplyCacheEvent("L2", "等待");
             skippedVideoCheck = false;
+            radStatus = spaceStatus = "";
             txtLog.Clear();
             AppendLog("$ powershell.exe " + arguments);
             AppendLog("");
@@ -587,7 +603,42 @@ namespace Hd2IntroModder
                 try { BeginInvoke(new Action<string, string>(ApplyCacheEvent), stage, status); }
                 catch (InvalidOperationException) { }
             }
+            if (e.Data.StartsWith("HD2_PREFLIGHT|", StringComparison.Ordinal) ||
+                e.Data.StartsWith("HD2_SPACE|", StringComparison.Ordinal))
+            {
+                try { BeginInvoke(new Action<string>(ApplyPreflight), e.Data); }
+                catch (InvalidOperationException) { }
+            }
             AppendLog(e.Data);
+        }
+
+        private void ApplyPreflight(string line)
+        {
+            var rad = System.Text.RegularExpressions.Regex.Match(line,
+                @"\AHD2_PREFLIGHT\|RAD\|(RUN|HIT|PASS|HEADER_ONLY|FAIL)\z");
+            if (rad.Success)
+            {
+                radStatus = rad.Groups[1].Value;
+                switch (radStatus)
+                {
+                    case "RUN": lblHint.Text = "正在测试 RAD 编码兼容性 / Testing RAD encoding…"; break;
+                    case "FAIL": lblHint.Text = "RAD 预检失败，请检查编码器 / RAD preflight failed. Check the encoder."; break;
+                    case "HEADER_ONLY": lblHint.Text = "RAD 仅验证文件头 / RAD header only. Decoder unavailable."; break;
+                    default: lblHint.Text = "RAD 预检通过 / RAD preflight passed"; break;
+                }
+            }
+            var space = System.Text.RegularExpressions.Regex.Match(line,
+                @"\AHD2_SPACE\|(PLAN|PACK|ZIP)\|(OK|LOW|INSUFFICIENT|UNKNOWN)\|[0-9]+\|[0-9]+\z");
+            if (space.Success)
+            {
+                spaceStatus = space.Groups[2].Value;
+                if (spaceStatus == "INSUFFICIENT")
+                    lblHint.Text = "磁盘空间不足，请释放空间后重试 / Insufficient disk space. Free space and retry.";
+                else if (spaceStatus == "LOW")
+                    lblHint.Text = "磁盘剩余空间较少 / Low disk space";
+                else if (spaceStatus == "UNKNOWN")
+                    lblHint.Text = "无法核对磁盘空间 / Free space unknown";
+            }
         }
 
         private void BuildFinished(int exitCode)
@@ -609,7 +660,8 @@ namespace Hd2IntroModder
             else
             {
                 lblStatus.Text = "失败 (exit " + exitCode + ")";
-                lblHint.Text = "脚本拒绝输出不可用的成品。看上面的日志：若提示缺少依赖，请点「依赖检查」。";
+                if (radStatus != "FAIL" && spaceStatus != "INSUFFICIENT")
+                    lblHint.Text = "生成失败，请查看下方日志或导出脱敏报告。 / Check the log or export diagnostics.";
             }
             RefreshCacheUsage();
         }
@@ -658,6 +710,26 @@ namespace Hd2IntroModder
             chkForceRebuild.Enabled = btnStart.Enabled;
             btnCache.Enabled = idle && cacheScriptPath.Length != 0 && File.Exists(cacheScriptPath);
             btnDeployment.Enabled = idle && rootDir.Length != 0;
+            btnDiagnostics.Enabled = idle && rootDir.Length != 0 &&
+                File.Exists(Path.Combine(rootDir, "tools", "export-diagnostics.ps1"));
+        }
+
+        private void ExportDiagnostics()
+        {
+            if (proc != null || cacheBusy) return;
+            cacheBusy = true;
+            UpdateCacheControls();
+            btnDeps.Enabled = false;
+            lblHint.Text = Diagnostics.Progress;
+            Diagnostics.Export(this, Path.Combine(rootDir, "tools"), "", "", radStatus, spaceStatus,
+                delegate(bool ok, string message)
+                {
+                    lblHint.Text = ok ? "已导出到输出目录 / Saved in output\\diagnostics" : message;
+                    AppendLog(message);
+                    cacheBusy = false;
+                    btnDeps.Enabled = true;
+                    UpdateCacheControls();
+                });
         }
 
         private void RefreshCacheUsage()
@@ -716,6 +788,48 @@ namespace Hd2IntroModder
             txtLog.AppendText(line + "\r\n");
             txtLog.SelectionStart = txtLog.TextLength;
             txtLog.ScrollToCaret();
+        }
+    }
+
+    internal static class Diagnostics
+    {
+        internal const string Progress = "正在导出，仅保存在本机… / Saving locally…";
+
+        internal static void Export(Control owner, string tools, string folder, string locale,
+            string radStatus, string spaceStatus, Action<bool, string> finished)
+        {
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                bool ok = false;
+                string message = "导出失败，请检查工具目录和写入权限 / Check tool folder and write access.";
+                try
+                {
+                    string script = Path.Combine(tools, "export-diagnostics.ps1");
+                    string args = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script + "\"";
+                    if (folder.Length != 0) args += " -GameDir \"" + DeploymentForm.GameRoot(folder) + "\"";
+                    if (locale.Length != 0) args += " -Language " + locale;
+                    if (radStatus.Length != 0) args += " -RadStatus " + radStatus;
+                    if (spaceStatus.Length != 0) args += " -SpaceStatus " + spaceStatus;
+                    var start = CacheControl.PowerShellStartInfo(args);
+                    start.FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+                    int code;
+                    string output = DeploymentForm.RunCaptured(start, out code).TrimEnd('\r', '\n');
+                    var match = System.Text.RegularExpressions.Regex.Match(output,
+                        @"\AHD2_DIAGNOSTICS\|(hd2-diagnostics-[0-9a-f]{32}\.json)\z");
+                    if (code == 0 && match.Success)
+                    {
+                        string file = Path.Combine(Path.GetDirectoryName(tools), "output", "diagnostics", match.Groups[1].Value);
+                        if (File.Exists(file) && new FileInfo(file).Length > 0)
+                        {
+                            ok = true;
+                            message = "脱敏报告仅保存在本机 / Diagnostics saved locally\r\n" + file;
+                        }
+                    }
+                }
+                catch (Exception) { } // Never display raw helper errors as a report.
+                try { owner.BeginInvoke(finished, ok, message); }
+                catch (InvalidOperationException) { }
+            });
         }
     }
 
@@ -913,6 +1027,7 @@ namespace Hd2IntroModder
         private readonly ComboBox language = new ComboBox();
         private readonly Button browse = new Button();
         private readonly Button generate = new Button();
+        private readonly Button diagnose = new Button();
         private readonly TextBox result = new TextBox();
         private bool busy;
 
@@ -983,6 +1098,11 @@ namespace Hd2IntroModder
             result.Anchor = AnchorStyles.Left | AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Right;
             var close = new Button { Text = "关闭 / Close", DialogResult = DialogResult.Cancel,
                 Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
+            diagnose.Text = "导出脱敏报告 / Export diagnostics";
+            diagnose.SetBounds(14, 376, 276, 30);
+            diagnose.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
+            diagnose.Click += delegate { Diagnose(); };
+            Controls.Add(diagnose);
             close.SetBounds(644, 376, 136, 30);
             CancelButton = close;
             Controls.AddRange(new Control[] { warning, gameLabel, game, browse, languageLabel, language, generate, result, close });
@@ -997,6 +1117,22 @@ namespace Hd2IntroModder
         {
             game.Enabled = language.Enabled = browse.Enabled = ((Button)CancelButton).Enabled = !busy;
             generate.Enabled = !busy && game.Text.Trim().Length != 0 && language.SelectedIndex >= 0;
+            diagnose.Enabled = generate.Enabled && File.Exists(Path.Combine(tools, "export-diagnostics.ps1"));
+        }
+
+        private void Diagnose()
+        {
+            if (!diagnose.Enabled || busy) return;
+            busy = true;
+            UpdateActions();
+            result.Text = Diagnostics.Progress;
+            Diagnostics.Export(this, tools, game.Text.Trim(), ((SubtitleLanguage)language.SelectedItem).Code, "", "",
+                delegate(bool ok, string message)
+                {
+                    result.Text = message;
+                    busy = false;
+                    UpdateActions();
+                });
         }
 
         private void Generate()
@@ -1029,6 +1165,24 @@ namespace Hd2IntroModder
             });
         }
 
+        internal static string FailureHint(string response)
+        {
+            var match = System.Text.RegularExpressions.Regex.Match(response, @"\AERROR: \[([A-Z_]+)\]");
+            switch (match.Groups[1].Value)
+            {
+                case "GAME_DATA": return "请确认游戏根目录 / Check game folder.";
+                case "INDEX_CHANGED": return "资源索引已变化 / Resource index changed.";
+                case "ARCHIVE_INVALID": return "游戏资源异常 / Invalid game archive.";
+                case "TABLE_MISSING": return "找不到语言表 / Language table missing.";
+                case "TABLE_CHANGED": return "语言表已变化 / Language table changed.";
+                case "CUE_CHANGED": return "开场字幕行已变化 / Opening subtitle changed.";
+                case "CONFLICT": return "字幕补丁冲突 / Subtitle patch conflict.";
+                case "PATCH_INVALID": return "补丁校验失败 / Patch verification failed.";
+                case "OUTPUT_ERROR": return "无法写入补丁 / Cannot write patch.";
+                default: return "";
+            }
+        }
+
         private string GenerateFile(string folder, string locale)
         {
             string script = Path.Combine(tools, "intro-subtitles.py");
@@ -1054,6 +1208,8 @@ namespace Hd2IntroModder
             start.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
             int code;
             string response = DeploymentForm.RunCaptured(start, out code).Trim();
+            string hint = FailureHint(response);
+            if (code != 0 && hint.Length != 0) throw new IOException(hint + "\r\n" + response);
             string path = Path.Combine(target, PatchName);
             if (code != 0 || response != "HD2_INTRO_SUBTITLES|OK|" + locale + "|" + PatchName ||
                 !File.Exists(path) || new FileInfo(path).Length == 0)
@@ -1341,7 +1497,7 @@ namespace Hd2IntroModder
 
             Label l1 = new Label();
             l1.Text = "生成一个游戏内可用的 mod 需要以下依赖。标记为「可代下载」的项，"
-                + "在你确认后由本程序下载并解压到下面的目录（不写系统盘）。";
+                + "在你确认后由本程序下载并解压到下面的目录，解压前校验 SHA256。";
             l1.Location = new Point(14, 12);
             l1.Size = new Size(852, 32);
             l1.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
@@ -1396,7 +1552,7 @@ namespace Hd2IntroModder
 
             DataGridViewTextBoxColumn cUrl = new DataGridViewTextBoxColumn();
             cUrl.Name = "url";
-            cUrl.HeaderText = "下载地址（可自行改成你信任的镜像）";
+            cUrl.HeaderText = "首选下载地址（从清单选择）";
             // Fill so this column takes (or gives back) every pixel the window gains or loses;
             // the other columns keep fixed widths.
             cUrl.AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
@@ -1508,7 +1664,7 @@ namespace Hd2IntroModder
         {
             if (proc == null || proc.HasExited) return;
             DialogResult r = MessageBox.Show(this,
-                "依赖下载仍在进行。强行关闭会中断下载（已下载的部分会被丢弃）。确定关闭吗？",
+                "依赖下载仍在进行。强行关闭会中断下载，可能需要重试。确定关闭吗？",
                 "下载进行中", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
             if (r != DialogResult.Yes) { e.Cancel = true; return; }
             try { proc.Kill(); } catch { }
@@ -1574,14 +1730,16 @@ namespace Hd2IntroModder
                 Encoding enc = MainForm.ConsoleEncoding();
                 psi.StandardOutputEncoding = enc;
                 psi.StandardErrorEncoding = enc;
-                Process p = new Process();
-                p.StartInfo = psi;
-                p.Start();
-                try { p.StandardInput.Close(); } catch { }
-                string stdout = p.StandardOutput.ReadToEnd();
-                p.WaitForExit();
-                p.Dispose();
-                return ParseDeps(stdout.Split('\n'), null);
+                using (var p = new Process { StartInfo = psi })
+                {
+                    p.Start();
+                    p.StandardInput.Close();
+                    p.BeginErrorReadLine();
+                    string stdout = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit();
+                    if (p.ExitCode != 0) return null;
+                    return ParseDeps(stdout.Split('\n'), null);
+                }
             }
             catch { return null; }
         }
@@ -1603,6 +1761,17 @@ namespace Hd2IntroModder
             return f.ContainsKey(key) ? f[key] : null;
         }
 
+        // Redirected Windows PowerShell text can lose characters outside the code page.
+        // Only fall back to legacy text when the helper omitted the encoded field.
+        private static string ReadPath(Dictionary<string, string> fields, string key)
+        {
+            string encoded = Field(fields, key + "64");
+            if (encoded == null) return Field(fields, key) ?? "";
+            try { return new UTF8Encoding(false, true).GetString(Convert.FromBase64String(encoded)); }
+            catch (FormatException) { return ""; }
+            catch (DecoderFallbackException) { return ""; }
+        }
+
         /// <summary>Maps one DEP| line onto a DepInfo. Absent fields keep their defaults.</summary>
         private static DepInfo ParseDepLine(string line)
         {
@@ -1615,7 +1784,8 @@ namespace Hd2IntroModder
             d.Condition = Field(f, "condition") ?? "";
             d.Note = Field(f, "note") ?? "";
             d.Url = Field(f, "url") ?? "";
-            d.Path = Field(f, "path") ?? "";
+            d.Path = ReadPath(f, "path");
+            if (f.ContainsKey("path64") && d.Path.Length == 0) d.Installed = false;
             string sources = Field(f, "sources");
             if (sources != null && sources.Length > 0) d.Sources = sources.Split(';');
             return d;
@@ -1625,9 +1795,8 @@ namespace Hd2IntroModder
         private static void ParseCheckLine(string line, string[] rootOut)
         {
             Dictionary<string, string> f = ParseFields(line);
-            string depsRoot = Field(f, "depsRoot");
             string gameDir = Field(f, "gameDir");
-            if (depsRoot != null) rootOut[0] = depsRoot;
+            rootOut[0] = ReadPath(f, "depsRoot");
             if (gameDir != null && rootOut.Length > 1) rootOut[1] = gameDir;
         }
 
@@ -1706,15 +1875,18 @@ namespace Hd2IntroModder
             string[] rootOut = new string[2];
             List<string> lines = RunSync("-Check -Lines");
             deps = ParseDeps(lines.ToArray(), rootOut);
-            depsRoot = rootOut[0] == null ? "" : rootOut[0];
+            depsRoot = ValidateDownloadRoot(rootOut[0]);
+            lblRoot.Text = "下载目录未知或不可用，请刷新依赖检查。 / Refresh the dependency check.";
             if (deps.Count == 0)
             {
+                grid.Rows.Clear();
                 LogLine("没有解析到任何依赖信息。请确认 tools\\deps.ps1 存在且可运行。");
                 foreach (string l in lines) LogLine(l);
             }
             else
             {
-                lblRoot.Text = "下载目录：" + depsRoot + (rootOut[1] != null && rootOut[1].Length > 0 ? "    （已定位游戏：" + rootOut[1] + "）" : "");
+                if (depsRoot.Length != 0)
+                    lblRoot.Text = "下载目录：" + depsRoot + (rootOut[1] != null && rootOut[1].Length > 0 ? "    （已定位游戏：" + rootOut[1] + "）" : "");
                 FillGrid();
                 int missing = 0;
                 foreach (DepInfo d in deps) if (!d.Installed) missing++;
@@ -1737,9 +1909,15 @@ namespace Hd2IntroModder
                 row.Cells["pick"].Value = false;
                 row.Cells["pick"].ReadOnly = !d.Auto || d.Installed;
                 string url = d.Url;
-                if (d.Sources.Length > 0) url = d.Sources[0];
+                if (d.Auto && d.Sources.Length > 0)
+                {
+                    var choices = new DataGridViewComboBoxCell();
+                    choices.Items.AddRange(d.Sources);
+                    row.Cells["url"] = choices;
+                    url = d.Sources[0];
+                }
                 row.Cells["url"].Value = url.Length > 0 ? url : "（来自游戏本体，无需下载）";
-                row.Cells["url"].ReadOnly = !d.Auto || url.Length == 0;
+                row.Cells["url"].ReadOnly = !d.Auto || d.Sources.Length < 2;
                 row.Cells["reach"].Value = "";
                 row.Tag = d;
             }
@@ -1804,12 +1982,53 @@ namespace Hd2IntroModder
             ApplyReachability(byId);
             LogLine("探测完成：可达 " + ok + " 个，不可达 " + fail + " 个。");
             if (ok == 0 && fail > 0)
-                LogLine("所有镜像都不可达。可以手动把「下载地址」改成你能访问的镜像（任意提供同名压缩包的地址）。");
+                LogLine("清单中的下载源均不可达，请检查网络或稍后重试。");
             btnTest.Enabled = true;
+        }
+
+        private string ValidateDownloadRoot(string value)
+        {
+            // Only accept the two destinations that a GUI check can return. A first
+            // install may create the leaf directory, but its parent must exist.
+            if (String.IsNullOrEmpty(value) || !System.Text.RegularExpressions.Regex.IsMatch(value, @"\A[A-Za-z]:\\"))
+                return "";
+            try
+            {
+                string path = value.TrimEnd('\\');
+                string project = Path.Combine(projectRoot, "deps");
+                string shared = Path.Combine(path.Substring(0, 3), "hd2-intro-modder-deps");
+                if (!path.Equals(project, StringComparison.OrdinalIgnoreCase) &&
+                    !path.Equals(shared, StringComparison.OrdinalIgnoreCase)) return "";
+                var leaf = new DirectoryInfo(path);
+                if (leaf.Parent == null || !leaf.Parent.Exists) return "";
+                for (var part = leaf; part != null; part = part.Parent)
+                {
+                    FileAttributes attributes;
+                    try { attributes = File.GetAttributes(part.FullName); }
+                    catch (FileNotFoundException) { if (part == leaf) continue; return ""; }
+                    catch (DirectoryNotFoundException) { if (part == leaf) continue; return ""; }
+                    if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != FileAttributes.Directory)
+                        return "";
+                }
+                return path;
+            }
+            catch (Exception) { return ""; }
+        }
+
+        private static string DownloadArguments(string root, string which, string sources)
+        {
+            return "-Download -Which " + which + " -Source \"" + sources + "\" -DepsRoot \"" + root + "\"";
         }
 
         private void RunDownload()
         {
+            string confirmedRoot = ValidateDownloadRoot(depsRoot);
+            if (confirmedRoot.Length == 0)
+            {
+                MessageBox.Show(this, "下载目录未知或不可用，请先刷新依赖检查。\r\nRefresh the dependency check before downloading.",
+                    "无法下载 / Download unavailable", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             List<DepInfo> picked = new List<DepInfo>();
             List<string> urls = new List<string>();
             foreach (DataGridViewRow row in grid.Rows)
@@ -1843,8 +2062,8 @@ namespace Hd2IntroModder
             }
 
             string msg = "即将下载以下依赖：\r\n\r\n" + list.ToString()
-                + "\r\n保存位置：" + depsRoot + "\r\n\r\n"
-                + "下载来源为上述第三方官方发行地址，本程序只做下载与解压，不安装、不写系统目录、不改注册表。\r\n\r\n"
+                + "\r\n保存位置：" + confirmedRoot + "\r\n\r\n"
+                + "首选地址失败时会尝试清单内的其他来源。下载指定版本，校验 SHA256 后解压，不改注册表。\r\n\r\n"
                 + "确认开始下载吗？";
             if (MessageBox.Show(this, msg, "确认下载依赖", MessageBoxButtons.YesNo, MessageBoxIcon.Question)
                 != DialogResult.Yes) return;
@@ -1858,8 +2077,7 @@ namespace Hd2IntroModder
 
             // -Source carries "id=url;id=url" (no inner quotes), which survives the
             // Windows command line intact.
-            string tail = "-Download -Which " + which.ToString() + " -Source \"" + srcMap.ToString() + "\"";
-            StartStream(tail);
+            StartStream(DownloadArguments(confirmedRoot, which.ToString(), srcMap.ToString()));
         }
 
         private void StartStream(string tail)

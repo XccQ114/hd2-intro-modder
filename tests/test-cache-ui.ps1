@@ -1,5 +1,5 @@
 # Exercise an offscreen .NET Framework WinForms build under Windows PowerShell 5.1.
-# Only the isolated fake build and Stats command below may run.
+# Only the isolated fake build, dependency, diagnostics and Stats commands below may run.
 param([string]$Exe = (Join-Path $PSScriptRoot '..\hd2-intro-modder.exe'))
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -47,6 +47,17 @@ $dir = Join-Path ([IO.Path]::GetTempPath()) ('hd2_ui_' + [guid]::NewGuid().ToStr
 [void][IO.Directory]::CreateDirectory($dir)
 $form = $null
 try {
+    [void][IO.Directory]::CreateDirectory((Join-Path $dir 'tools'))
+    $diag = Join-Path $dir 'tools\export-diagnostics.ps1'
+    [IO.File]::WriteAllText($diag,@'
+param([string]$RadStatus,[string]$SpaceStatus)
+if ($args.Count -or $RadStatus -cne 'FAIL' -or $SpaceStatus -cne 'LOW') { throw 'unexpected argument' }
+$dest = Join-Path $PSScriptRoot '..\output\diagnostics'
+[void][IO.Directory]::CreateDirectory($dest)
+$name = 'hd2-diagnostics-' + [guid]::NewGuid().ToString('N') + '.json'
+[IO.File]::WriteAllText((Join-Path $dest $name),'{}')
+'HD2_DIAGNOSTICS|' + $name
+'@)
     $fake = Join-Path $dir 'build-mod.ps1'
     $control = Join-Path $dir 'cache-control.ps1'
     [IO.File]::WriteAllText($control, @'
@@ -65,11 +76,32 @@ if ($ForceRebuild) {
 Write-Host 'HD2_CACHE|L1|SKIP'
 Write-Host 'HD2_CACHE|L2|HIT'
 Write-Host 'HD2_CACHE|L2|REJECT'
+Write-Host 'HD2_SPACE|PLAN|LOW|100|90'
+Write-Host 'HD2_PREFLIGHT|RAD|RUN'
+Write-Host 'HD2_PREFLIGHT|RAD|FAIL'
+Write-Host 'HD2_PREFLIGHT|RAD|PASS|extra'
 exit 1
 '@)
     $form = [Activator]::CreateInstance($main)
     [void]$form.Handle
     Set-UiField rootDir $dir
+    $checkFile = Join-Path $dir 'tools\deps.ps1'
+    $checkButton = Get-UiField btnDeps
+    $quietCheck = $main.GetMethod('CheckDepsQuietly',$instance)
+    $installed = "'DEP|id=python|installed=1|path=python.exe'"
+    foreach ($body in 'exit 0', "$installed; exit 1", "$installed; exit 0") {
+        [IO.File]::WriteAllText($checkFile,$body)
+        $checkButton.Text = 'waiting'
+        [void]$quietCheck.Invoke($form,$null)
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        while ($checkButton.Text -eq 'waiting') {
+            [Windows.Forms.Application]::DoEvents()
+            if ($timer.Elapsed.TotalSeconds -gt 15) { throw 'Dependency check timed out' }
+            Start-Sleep -Milliseconds 15
+        }
+        $expected = if ($body -eq "$installed; exit 0") { '\u9f50\u5168' } else { '\u68c0\u6d4b\u5931\u8d25' }
+        Assert-Ui ($checkButton.Text -match $expected) "Incorrect dependency check state for $body"
+    }
     Set-UiField scriptPath $fake
     Set-UiField cacheScriptPath $control
     (Get-UiField txtVideo).Text = $fake
@@ -94,6 +126,20 @@ exit 1
     $rejected = (Get-UiField lblCacheL2).Text
     [void]$main.GetMethod('ApplyCacheEvent',$instance).Invoke($form,@('L2','REJECT'))
     Assert-Ui ((Get-UiField lblCacheL2).Text -ceq $rejected) 'Final rejection lost'
+    Assert-Ui ((Get-UiField lblHint).Text -match 'RAD preflight failed') 'Missing RAD failure feedback'
+    $export = $main.GetMethod('ExportDiagnostics',$instance)
+    [void]$export.Invoke($form,$null)
+    Assert-Ui (!(Get-UiField btnDiagnostics).Enabled -and !(Get-UiField btnStart).Enabled -and
+        !(Get-UiField btnDeployment).Enabled -and !(Get-UiField btnCache).Enabled) 'Diagnostics race'
+    Wait-UiIdle
+    Assert-Ui ((Get-UiField btnDiagnostics).Enabled -and (Get-UiField txtLog).Text -match 'Diagnostics saved locally') 'Diagnostics unavailable'
+    [IO.File]::WriteAllText($diag,"'HD2_DIAGNOSTICS|private_path'")
+    [void]$export.Invoke($form,$null)
+    Wait-UiIdle
+    Assert-Ui ((Get-UiField lblHint).Text -match 'Check tool folder' -and
+        (Get-UiField txtLog).Text -notmatch 'private_path') 'Raw diagnostic error exposed'
+    [void]$main.GetMethod('ApplyPreflight',$instance).Invoke($form,@('HD2_SPACE|ZIP|INSUFFICIENT|2048|0'))
+    Assert-Ui ((Get-UiField lblHint).Text -match 'Insufficient disk space') 'Missing space failure feedback'
     $dialogType = $assembly.GetType('Hd2IntroModder.CacheForm',$true)
     $dialog = [Activator]::CreateInstance($dialogType,$instance,$null,@($control.PSObject.BaseObject),$null)
     try {

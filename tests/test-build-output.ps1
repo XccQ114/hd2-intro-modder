@@ -34,13 +34,23 @@ function Wait-Fixture($Run,[string]$Name,[int]$Expected=0) {
     if ($Run.Child.ExitCode -ne $Expected -or ($Expected -eq 0 -and $log -notmatch 'HD2_DECODE_OK')) {
         throw "$Name failed (exit $($Run.Child.ExitCode)): $log $($Run.Err.Result)"
     }
+    if ($Expected -eq 0) {
+        foreach ($stage in 'PLAN','PACK') {
+            if (!$log.Contains("HD2_SPACE|$stage|")) { throw "Missing $stage disk check" }
+        }
+        if ($Name -eq 'warmup' -and !$log.Contains('HD2_PREFLIGHT|RAD|PASS')) { throw 'Missing real RAD preflight' }
+        if ($Name -in 'first','second' -and (!$log.Contains('HD2_SPACE|ZIP|') -or $log.Contains('HD2_PREFLIGHT|RAD|RUN'))) {
+            throw 'Expected ZIP check and no re-encoding of preflight on a warm build'
+        }
+    }
     if ($Name -in 'first','second' -and $log -notmatch 'HD2_CACHE\|L2\|HIT') { throw 'Expected a warm build' }
 }
 try {
     [void][IO.Directory]::CreateDirectory($root)
     foreach ($f in 'build-mod.ps1','assets\9ba626afa44a3aa3.patch_0','src\make-final-patch2.py',
         'tools\encode.ps1','tools\cache-control.ps1','tools\scripts\cache.ps1','tools\scripts\media.ps1',
-        'tools\scripts\encoder.ps1','tools\scripts\python-runtime.ps1','tools\binktest\binktest.exe') {
+        'tools\scripts\encoder.ps1','tools\scripts\deps-root.ps1','tools\scripts\disk-space.ps1','tools\scripts\rad-preflight.ps1',
+        'tools\scripts\python-runtime.ps1','tools\binktest\binktest.exe') {
         $dest=Join-Path $root $f
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
         [IO.File]::Copy((Join-Path $repo $f),$dest)
@@ -51,12 +61,45 @@ try {
     Copy-Item -LiteralPath $Wem -Destination "$root\audio.wem"
     Copy-Item -LiteralPath $BinkDll -Destination "$root\game\bin\bink2w64.dll"
     Copy-Item -LiteralPath $Notice -Destination "$root\assets\83cc35d311ee2648.stream"
+    $config = "$root\config.json"
+    [IO.File]::WriteAllText($config,'{"gameDir":"","extra":{"preserve":1}}')
+    # Simulate a second writer with a stale snapshot, then a locked destination.
+    & {
+        $tree = [Management.Automation.Language.Parser]::ParseFile("$root\build-mod.ps1",[ref]$null,[ref]$null)
+        $save = $tree.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Save-Cfg' },$true)
+        . ([scriptblock]::Create($save.Extent.Text))
+        function W { }
+        $CfgFile = $config
+        $cfg = @{ wwise = 'one' }
+        Save-Cfg
+        $cfg = @{ wwise = 'stale'; wproj = 'two' }
+        Save-Cfg
+        $locked = [IO.File]::OpenRead($config)
+        try { $cfg = @{ gameDir = 'locked' }; Save-Cfg } finally { $locked.Dispose() }
+        $obj = Get-Content -LiteralPath $config -Raw | ConvertFrom-Json
+        if ($obj.wwise -ne 'one' -or $obj.wproj -ne 'two' -or $obj.gameDir -or $obj.extra.preserve -ne 1) {
+            throw 'Optional preferences were lost or overwritten'
+        }
+    }
     [IO.File]::WriteAllText("$root\output\intro.zip",'existing zip')
     Wait-Fixture (Start-Fixture 'warmup' ('-Out "{0}\reference"' -f $root)) 'warmup'
     $a=Start-Fixture 'first' '-Zip'
     $b=Start-Fixture 'second' '-Zip'
     Wait-Fixture $a 'first'
     Wait-Fixture $b 'second'
+    $config = "$root\config.json"
+    $saved = Get-Content -LiteralPath $config -Raw | ConvertFrom-Json
+    # Explicit per-run GameDir must not be persisted.
+    if ('gameDir' -notin $saved.PSObject.Properties.Name -or $saved.gameDir -ne '') {
+        throw 'Concurrent builds did not preserve preferences'
+    }
+    $before = (Get-FileHash -LiteralPath $config).Hash
+    $lock = [IO.File]::OpenRead($config)
+    try {
+        Wait-Fixture (Start-Fixture 'locked' ('-Out "{0}\locked"' -f $root)) 'locked'
+    } finally { $lock.Dispose() }
+    if ($before -ne (Get-FileHash -LiteralPath $config).Hash -or
+        (Get-ChildItem -LiteralPath $root -Filter 'config.json.*.tmp')) { throw 'Locked config changed or leaked a temp file' }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     foreach ($i in 2,3) {
         $target="$root\output\intro-$i"

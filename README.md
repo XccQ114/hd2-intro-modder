@@ -1,6 +1,6 @@
 # hd2-intro-modder
 
-> **当前版本 v1.4.0**（2026-12-26）｜ 变更历史见 [CHANGELOG.md](CHANGELOG.md)
+> **工具版本 v1.4.1**｜ 变更历史见 [CHANGELOG.md](CHANGELOG.md)
 
 把一段 MP4 打包成《绝地潜兵 2》开场动画替换 mod（一条命令）。
 
@@ -27,6 +27,23 @@
 > **为什么首次运行会「重建告示视频」**：原版开场告示视频属于游戏数据，**本项目不分发**。首次运行时脚本会读取你游戏 `data\bundles.*.nxa` 里的包索引与数据块把它还原出来 —— 用**内置的纯 Python LZ4 解码器**，因此**不需要任何额外依赖、也不需要联网**。结果与游戏原版**逐字节相同**（SHA256 已实测一致）。默认复用已有告示。显式传入 `-GameDir` 时，脚本从指定安装的包文件临时提取告示，不覆盖原件。如果没有包文件，会提示并沿用已有告示。
 
 ## 安装依赖
+
+### 下载校验与安装恢复
+
+自动下载使用 [固定清单](tools/dependencies.json) 中的 Python 3.12.10 嵌入版和 Gyan FFmpeg 8.1.1 Essentials。需要 Windows 自带的 `curl.exe`。只能选清单内的 HTTPS 地址，解压前会核对整个 ZIP 的 SHA-256。校验失败请重新下载或改选清单内的其他来源。工具不会强制升级你已装好的可用版本。
+
+若替换依赖时中断，请重新选择缺失的依赖并确认下载。工具会先检查本次安装记录，必要时从对应的 `.previous-*` 目录恢复。单独检查依赖不会修改安装。遇到记录异常时请保留原目录、备份和 `.install.pending`，避免手动合并。
+
+如果界面已显示安装成功、无法重新勾选，但仍有待处理记录，请在工具目录运行以下命令。按实际情况把 `python` 换成 `ffmpeg`。已有可用版本时会跳过下载。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\deps.ps1 -Download -Which python
+```
+
+### 构建前检查
+
+- 首次需要编码时，RAD 会先用三帧合成画面测试当前编码器和游戏解码器。预检通过记录可复用。选择强制重编会重新预检，`-NoCache` 会跳过记录的读写。使用外置 WEM 且缺少游戏 DLL 时，`HEADER_ONLY` 只表示文件头符合要求。
+- 工具会检查工作盘、输出盘和中文路径编码所用的临时盘。压缩大小是估值，余量偏低会提示。低于已知所需空间和 16 MiB 预留时会停止。网络或重定向路径可能需要手动检查。
 
 ### RAD Video Tools（必需，免费）
 
@@ -133,6 +150,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\test-built-mod.ps1 -Pa
 python -B tools\intro-subtitles.py --game-dir "D:\Steam\steamapps\common\Helldivers 2" --language zh-CN --out-dir "output\intro-subtitles-zh"
 ```
 
+- 只读诊断示例为 `python -B tools\intro-subtitles.py --diagnose --game-dir "D:\Steam\steamapps\common\Helldivers 2" --language zh-CN`。若索引、语言表或目标字幕发生变化，请停止使用旧字幕补丁并等待兼容性更新。
 - 每次生成一张表。要只检查兼容性，可用 `--check-only` 替换 `--out-dir` 和路径。生成目录必须是新路径。
 - 工具读取本机安装，核对游戏包索引、语言表和目标行的指纹，只清空一条征兵时间轴。当前覆盖 Steam Build 27243501 中全部 15 张征兵字幕表。游戏更新后如不匹配，请停止使用旧补丁。不要分发从本机生成的语言表。
 - 退出游戏后，仅在本工具的视频补丁对位于 `.patch_0` 且槽位 1 空闲时，才把独立字幕补丁放在它们旁边。要恢复原版字幕，移出这份字幕补丁即可。不要覆盖其他文件，也不要留下跳号。
@@ -189,7 +207,7 @@ flags 不是随便一个数，它跟编码参数绑定（本机实测 `/V` → f
 | `0x00000010` 等无 `0x40000` 位 | `/V201`（BA1.1，且容器变成 `KB2j`） | ❌ 拒绝输出 |
 | **`0x08040012`**（= 反馈里的 `0x8040012`） | **RAD Video Tools 2026.11 编出来的**（换任何 `/V` 都躲不掉） | ❌ 拒绝输出，**装回旧版编码器即可** |
 
-遇到时工具会在 `log\` 下写一份 **`flags-mismatch-<时间>.txt`**，里面含：实际 encoder 路径 + 文件版本 + 完整 SHA256、容器魔数、源分辨率/fps、`decoded` 与 `expected` 位解析对照。
+正式编码后发现 flags 异常时，工具会在 `log\` 下写一份 **`flags-mismatch-<时间>.txt`**，里面含：实际 encoder 路径 + 文件版本 + 完整 SHA256、容器魔数、源分辨率/fps、`decoded` 与 `expected` 位解析对照。
 
 处理顺序：
 
@@ -198,20 +216,13 @@ flags 不是随便一个数，它跟编码参数绑定（本机实测 `/V` → f
    - 从 v1.3.2 起，编码器 ≥ 2026.11 时依赖扫描阶段就会打 `[WARN]`，不用等编码完才发现。
 2. **别改头**。`0x40010 → 0x40012` 改头是无效的（数据位流与 flags 强绑定，游戏内照样崩）；`0x8000000` 能否安全剥离同样**未经实测**。只有重新编码才算数。
 3. 确认**没有手动**用 RAD 图形界面编过视频再塞进 `output\` —— 那个流程不传 `/V6344`，必崩。
-4. 把 `log\build-mod-*.log` + `log\flags-mismatch-*.txt` 一起回贴：定位需要的硬信息（编码器路径/版本/SHA256、魔数、flags 位解析）都在那个 `.txt` 里；日志用来还原当时的完整过程。
+4. 如果预检已经拦截了编码，可能还没有正式编码的 flags 报告。请先查看预检结果。
 
 ## 故障反馈（报错怎么办）
 
-遇到任何报错或失败，请收集以下信息后反馈（按重要性排序）：
+点击「导出脱敏报告」，本机将生成 `output\diagnostics\hd2-diagnostics-*.json`。字幕问题请在字幕页选择对应语言后导出。报告只收集预设字段，包括依赖检测结果、清单版本、剩余空间、缓存、部署和字幕状态。清单版本仅指自动下载包。报告不会自动上传。
 
-1. **日志文件（最重要）**：每次运行都会生成 `log\build-mod-<日期时间>.log`（自动保留最近 20 份）。把**整个文件内容**贴出来即可。
-2. **报错窗口截图**：脚本出错时会暂停等待按键、窗口不闪退，此时直接截图。
-3. **视频信息**：文件名（是否含中文/空格）、分辨率（如 852x480 / 1920x1080）、编码格式（如 H.264 / HEVC）。
-4. **运行方式**：右键「使用 PowerShell 运行」还是命令行？带了哪些参数（`-Wem` / `-Num` / `-Zip` 等）？
-5. **环境信息**：Windows 版本、Python 版本、各依赖（RAD Video Tools / ffmpeg / Wwise）是否已装、装在哪个路径。
-6. **项目来源**：从哪获取的本工具、获取日期。
-
-> 反馈前建议先自查：运行窗口里的环境扫描结果是否有 `[MISS]` 项（缺的依赖会列出）。若有，先按「安装依赖」装齐再重跑。
+分享前请先检查报告，并补充复现步骤。避免粘贴完整日志、个人路径、原视频或游戏文件。诊断显示未知时，可以提供去除个人信息的报错片段。
 
 ## AI 协作声明
 
@@ -234,7 +245,7 @@ flags 不是随便一个数，它跟编码参数绑定（本机实测 `/V` → f
 
 # hd2-intro-modder
 
-> **Current version v1.4.0** (2026-12-26) | see [CHANGELOG.md](CHANGELOG.md) for what changed
+> **Tool version v1.4.1** | see [CHANGELOG.md](CHANGELOG.md) for what changed
 
 Turn a MP4 into a Helldivers 2 intro-replacement mod (one command).
 
@@ -261,6 +272,23 @@ Built-in (no install): binktest tools, packager scripts, the base container temp
 > **Why the first run rebuilds the notice video**: the vanilla intro notice is game data, so **this project does not ship it**. On the first run the script reads the package index and data blocks inside your game's `data\bundles.*.nxa` and reconstructs it - using a **built-in pure-Python LZ4 decoder**, so it needs **no extra packages and no network**. The result is **byte-for-byte identical** to what the game ships (SHA256 verified). By default the build reuses an existing notice. An explicit `-GameDir` extracts a temporary notice from that installation without replacing the original. If bundles are unavailable, the build warns before reusing the existing notice.
 
 ## Install dependencies
+
+### Verified downloads and recovery
+
+Automatic downloads use the embedded Python 3.12.10 and Gyan FFmpeg 8.1.1 Essentials packages in the [version manifest](tools/dependencies.json). Windows `curl.exe` is required. Choose a listed HTTPS source. The installer checks the whole ZIP against its pinned SHA-256 before extraction. Retry a failed download or select another listed source. Existing working installations can stay in use.
+
+After an interrupted replacement, select the missing dependency and confirm the download again. The installer checks its journal first and restores the matching `.previous-*` directory if needed. Checking dependencies alone leaves the installation untouched. If the journal is invalid, keep the original directory, backups and `.install.pending` for investigation.
+
+If the GUI already shows the dependency as installed and disables the checkbox while a journal remains, run the following command in the tool directory. Replace `python` with `ffmpeg` as needed. A working installation skips the download.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\deps.ps1 -Download -Which python
+```
+
+### Before encoding
+
+- RAD tests three synthetic frames with the selected encoder and game decoder before the first encode. A successful probe can be reused. Force rebuild repeats it. `-NoCache` skips reading and saving the record. With an external WEM and no game DLL, `HEADER_ONLY` indicates that only the header passed.
+- Space checks cover the work and destination drives and temporary copies for non-ASCII paths. Low space for estimated compressed data triggers a warning. Falling below the known minimum plus 16 MiB stops the operation. Check network and redirected paths manually if free space is unavailable.
 
 ### RAD Video Tools (required, free)
 
@@ -367,6 +395,7 @@ If the original dialogue overlaps burned-in captions, open **Deployment → Expe
 python -B tools\intro-subtitles.py --game-dir "D:\Steam\steamapps\common\Helldivers 2" --language en-US --out-dir "output\intro-subtitles-en"
 ```
 
+- Run `python -B tools\intro-subtitles.py --diagnose --game-dir "D:\Steam\steamapps\common\Helldivers 2" --language en-US` for a read-only check. If the index, language table or target cue changed, set the old subtitle patch aside until compatibility is verified.
 - Generate one table at a time. Choose the matching language and region from the [subtitle table list](#subtitle-locales). Regenerate the patch if you change the subtitle language. Use `--check-only` in place of `--out-dir` and its path to test compatibility. Generation needs a new output directory.
 - The tool checks fingerprints for the local package index, language table and target row, then clears only the recruitment timeline. All 15 recruitment subtitle tables from Steam build 27243501 are supported. Remove stale patches if a game update changes the fingerprints. Keep the generated language table local.
 - Exit the game first. Only place this file next to the video pair if the pair occupies slot 0 and slot 1 is free. Move the subtitle file out to restore the original captions. Avoid overwrites and gaps in numbering.
@@ -397,7 +426,7 @@ The flags word is tied to the encoder settings (measured `/V` → flags numbers;
 | `0x00000010` and friends without `0x40000` | `/V201` (BA1.1, container becomes `KB2j`) | ❌ refused |
 | **`0x08040012`** (the `0x8040012` from the bug report) | **written by RAD Video Tools 2026.11** (no `/V` choice avoids it) | ❌ refused - **install an older encoder and it works** |
 
-When it happens the tool writes **`log\flags-mismatch-<timestamp>.txt`** containing: the encoder path + file version + full SHA256, the container magic, source resolution/fps, and a `decoded` vs `expected` flag breakdown.
+A flags mismatch after a full encode produces **`log\flags-mismatch-<timestamp>.txt`** containing: the encoder path + file version + full SHA256, the container magic, source resolution/fps, and a `decoded` vs `expected` flag breakdown.
 
 What to do:
 
@@ -406,20 +435,13 @@ What to do:
    - From v1.3.2 the tool prints a `[WARN]` during the dependency scan when the encoder is 2026.11 or newer, so you see it before spending time encoding.
 2. **Do not patch the header.** Turning `0x40010` into `0x40012` does not work - the bitstream is tied to the flag and the game still crashes; whether `0x8000000` can be stripped is **untested**. Only a re-encode counts.
 3. Make sure you did **not** encode the video by hand in the RAD GUI and drop it into `output\` — that path never passes `/V6344` and will crash.
-4. Report `log\build-mod-*.log` together with `log\flags-mismatch-*.txt`: the hard facts (encoder path/version/SHA256, container magic, flag breakdown) live in that `.txt`; the log shows the full sequence of what happened.
+4. If the probe stopped the build early, there may be no full encode flags report. Check the preflight result first.
 
 ## Troubleshooting / reporting bugs
 
-If anything fails, please collect and report the following (most important first):
+Click **Export diagnostics** to save a local `output\diagnostics\hd2-diagnostics-*.json` file. For subtitle issues, select the matching language on the subtitle page before exporting. The report uses fixed fields for detection results, package versions, free space, cache, deployment and subtitle status. Package versions refer to automatic downloads. The tool never uploads this report.
 
-1. **The log file (most important)**: every run writes `log\build-mod-<timestamp>.log` (last 20 kept). Paste the **whole file**.
-2. **Screenshot of the error window**: on errors the script pauses and keeps the window open - screenshot it.
-3. **Video info**: file name (contains non-ASCII chars / spaces?), resolution (e.g. 852x480 / 1920x1080), codec (e.g. H.264 / HEVC).
-4. **How you ran it**: right-click "Run with PowerShell" or command line? Which parameters (`-Wem` / `-Num` / `-Zip` ...)?
-5. **Environment**: Windows version, Python version, whether RAD Video Tools / ffmpeg / Wwise are installed, and where.
-6. **Source**: where you got this tool and when.
-
-> Before reporting: check the environment scan in the run window for `[MISS]` lines - missing dependencies are listed there. Install them per "Install dependencies" and rerun.
+Review the report before sharing it and include steps to reproduce the problem. Keep full logs, personal paths, media and game files private. For an unknown result you can include a redacted excerpt of the error.
 
 ## AI assistance
 

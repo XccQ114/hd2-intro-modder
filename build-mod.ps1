@@ -110,6 +110,8 @@ $MakePatchPy = Join-Path $PySrc 'make-final-patch2.py'
 . (Join-Path $Scripts 'media.ps1')
 . (Join-Path $Scripts 'encoder.ps1')
 . (Join-Path $Scripts 'cache.ps1')
+. (Join-Path $Scripts 'disk-space.ps1')
+. (Join-Path $Scripts 'rad-preflight.ps1')
 $BinkTest    = Join-Path $Bink 'binktest.exe'
 $V1   = Join-Path $Assets '83cc35d311ee2648.stream'
 $Base = Join-Path $Assets '9ba626afa44a3aa3.patch_0'
@@ -118,16 +120,8 @@ $Base = Join-Path $Assets '9ba626afa44a3aa3.patch_0'
 # Downloaded dependencies live here. Keep them inside the project, unless the project
 # itself sits on the system drive and another fixed drive is available - then that other
 # drive is used so the system drive stays clean.
-$DepsRoot = Join-Path $Root 'deps'
-try {
-    $projQual = Split-Path -Qualifier $Root -ErrorAction SilentlyContinue
-    if ($projQual -and ($projQual -eq $env:SystemDrive)) {
-        $otherDrives = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue |
-            Where-Object { $_.DeviceID -and ($_.DeviceID -ne $env:SystemDrive) } |
-            Sort-Object -Property FreeSpace -Descending)
-        if ($otherDrives.Count -gt 0) { $DepsRoot = Join-Path ($otherDrives[0].DeviceID + '\') 'hd2-intro-modder-deps' }
-    }
-} catch { }
+. (Join-Path $Scripts 'deps-root.ps1')
+$DepsRoot = Get-DepsRoot -Project $Root
 
 # A build that cannot produce a usable mod is quarantined into output\failed\ instead of
 # being handed to the user. Oldest quarantined builds are pruned beyond this count.
@@ -193,8 +187,43 @@ if (Test-Path -LiteralPath $CfgFile) {
     } catch { }
 }
 function Save-Cfg {
-    $o = [ordered]@{ wwise = [string]$cfg.wwise; wproj = [string]$cfg.wproj; gameDir = [string]$cfg.gameDir }
-    $o | ConvertTo-Json | Set-Content -LiteralPath $CfgFile -Encoding utf8
+    if (!$cfg.wwise -and !$cfg.wproj -and !$cfg.gameDir) { return }
+    $guard = $null
+    # Concurrent builds must never truncate a shared preferences file.
+    $tmp = $CfgFile + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    $created = $false
+    try {
+        $guard = [IO.FileStream]::new(($CfgFile + '.lock'), [IO.FileMode]::CreateNew,
+            [IO.FileAccess]::Write, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
+        $o = [pscustomobject]@{}
+        if ([IO.File]::Exists($CfgFile)) {
+            if ([IO.File]::GetAttributes($CfgFile) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked config' }
+            $o = [IO.File]::ReadAllText($CfgFile) | ConvertFrom-Json
+            if ($o -isnot [pscustomobject]) { throw 'Invalid config' }
+        }
+        $changed = $false
+        foreach ($key in 'wwise','wproj','gameDir') {
+            if ($cfg[$key] -and !$o.PSObject.Properties[$key].Value) {
+                $o | Add-Member -MemberType NoteProperty -Name $key -Value ([string]$cfg[$key]) -Force
+                $changed = $true
+            }
+        }
+        if (!$changed) { return }
+        $bytes = [Text.Encoding]::UTF8.GetBytes([string][char]0xFEFF + ($o | ConvertTo-Json -Depth 100))
+        $file = [IO.File]::Open($tmp, 'CreateNew', 'Write', 'None')
+        $created = $true
+        try { $file.Write($bytes, 0, $bytes.Length) } finally { $file.Dispose() }
+        if ([IO.File]::Exists($CfgFile)) {
+            if ([IO.File]::GetAttributes($CfgFile) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked config' }
+            [IO.File]::Replace($tmp, $CfgFile, [System.Management.Automation.Language.NullString]::Value)
+        } else { [IO.File]::Move($tmp, $CfgFile) }
+        $created = $false
+    } catch {
+        W '[WARN] Could not save optional preferences. Continuing with current settings.' 'Yellow'
+    } finally {
+        if ($created) { try { [IO.File]::Delete($tmp) } catch { } }
+        if ($guard) { $guard.Dispose() }
+    }
 }
 
 # ---- finders ----
@@ -701,6 +730,25 @@ $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($
 if (-not $automaticOut -and $Zip -and (Test-Path -LiteralPath ($Out + '.zip'))) {
     throw "ZIP already exists: $Out.zip. Choose a different -Out."
 }
+$wemBytes = 0L
+if ($Wem) { $wemBytes = (Get-Item -LiteralPath $Wem).Length }
+$planArgs = @{
+    Media=$media; SourceBytes=(Get-Item -LiteralPath $SrcVideo).Length
+    BaseBytes=(Get-Item -LiteralPath $Base).Length; NoticeBytes=(Get-Item -LiteralPath $V1).Length
+    WemBytes=$wemBytes; ExternalWem=[bool]$Wem; UseCache=[bool]$cacheDir; Zip=[bool]$Zip
+}
+$spacePlan = Get-Hd2SpacePlan @planArgs
+Test-Hd2BuildSpace $spacePlan $OutRoot $Out
+
+$radCheck = @{
+    Encoder=$radIdentity; Ffmpeg=$ffmpegExe; EncodeScript=$EncodePs1; Verifier=$BinkTest
+    Decoder=$binkDll; CacheDir=$cacheDir; ForceRebuild=[bool]$ForceRebuild
+    NoCache=[bool]$NoCache; AllowMissingDecoder=[bool]$Wem
+}
+# Check before a possibly long adaptation. For direct inputs a verified
+# L2 hit uses no encoder, so defer the probe until after the cache lookup.
+if ($media.Filter) { Invoke-RadPreflight @radCheck }
+
 $BuildWork = Join-Path $OutRoot ("work-" + $BuildId)
 New-Item -ItemType Directory -Path $BuildWork -Force | Out-Null
 W "Output: $Out" "Cyan"
@@ -743,7 +791,8 @@ elseif ($ForceRebuild) { Write-Host 'HD2_CACHE|L2|FORCE' }
 elseif ($bk2Hit) { Write-Host 'HD2_CACHE|L2|HIT' }
 else { Write-Host 'HD2_CACHE|L2|MISS' }
 if (-not $bk2Hit) {
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EncodePs1 -Video $Video -Output $Bk2 -EncoderPath $rv -ExpectedSHA256 $radIdentity.SHA256
+    if (-not $media.Filter) { Invoke-RadPreflight @radCheck }
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EncodePs1 -Video $Video -Output $Bk2 -EncoderPath $rv -ExpectedSHA256 $radIdentity.SHA256 -EstimatedBk2Bytes $spacePlan.Bk2
     if ($LASTEXITCODE -ne 0) { W "[FATAL] encode failed" "Red"; Stop-Script 1 }
     if (-not (Test-Path -LiteralPath $Bk2) -or (Get-Item -LiteralPath $Bk2).Length -eq 0) { W "[FATAL] encode produced no output" "Red"; Stop-Script 1 }
 }
@@ -927,6 +976,10 @@ if (-not $binkDll) {
 W "" "Cyan"
 W "[4/4] Packaging patch_$Num..." "Yellow"
 $packDir = if ($automaticOut) { Join-Path $BuildWork 'package' } else { $Out }
+$packageBytes = Measure-Hd2PackageBytes (Get-Item -LiteralPath $Base).Length (Get-Item -LiteralPath $V1).Length (Get-Item -LiteralPath $WemFile).Length $Bk2Lock.Length
+$packBudget = $packageBytes
+if ($Zip) { $packBudget += $packageBytes + 1MB }
+Assert-Hd2SpaceBudget PACK (Get-Hd2VolumeSpace $packDir) $packBudget $packageBytes
 & $py $MakePatchPy --wem $WemFile --v2 $Bk2 --v1 $V1 --base $Base --out $packDir --num $Num
 if ($LASTEXITCODE -ne 0) { W "[FATAL] package failed" "Red"; Stop-Script 1 }
 
@@ -950,6 +1003,8 @@ $patchFile = Join-Path $Out "9ba626afa44a3aa3.patch_$Num"
 $streamFile = $patchFile + '.stream'
 $zipPath = $Out + '.zip'
 if ($Zip) {
+    $zipBudget = (Get-Item -LiteralPath $patchFile).Length + (Get-Item -LiteralPath $streamFile).Length + 1MB
+    Assert-Hd2SpaceBudget ZIP (Get-Hd2VolumeSpace (Split-Path -Parent $zipPath)) $zipBudget 0L
     $zipTemp = Join-Path (Split-Path -Parent $zipPath) ("hd2-" + $BuildId + '.zip')
     try {
         Compress-Archive -LiteralPath $patchFile,$streamFile -DestinationPath $zipTemp

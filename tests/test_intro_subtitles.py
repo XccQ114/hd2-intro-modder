@@ -95,6 +95,118 @@ def run(installed_game, *arguments):
     return intro.main(['--game-dir', str(game), '--language', lang, *map(str, arguments)])
 
 
+def assert_diagnosis(installed_game, capsys, code, *arguments):
+    game, lang, *_ = installed_game
+
+    def snapshot():
+        return {p: p.read_bytes() if p.is_file() else None for p in game.parent.rglob('*')}
+
+    before = snapshot()
+    assert run(installed_game, '--diagnose', *arguments) == (0 if code == 'OK' else 1)
+    response = capsys.readouterr()
+    assert response.out == f'HD2_SUBTITLE_DIAG|{code}|{lang}\n'
+    assert response.out.isascii() and response.err == ''
+    assert snapshot() == before
+
+
+@pytest.mark.parametrize('installed_game', verifier.EXPECTED, indirect=True)
+def test_diagnose_validates_without_writing(installed_game, tmp_path, capsys):
+    assert_diagnosis(installed_game, capsys, 'OK')
+    assert_diagnosis(installed_game, capsys, 'OK', '--out-dir', tmp_path / '私有路径' / 'out')
+
+
+def assert_rejected(installed_game, code, tmp_path, capsys):
+    assert_diagnosis(installed_game, capsys, code)
+    out = tmp_path / 'no output'
+    for arguments in [('--check-only',), ('--out-dir', out)]:
+        assert run(installed_game, *arguments) == 1
+        response = capsys.readouterr()
+        assert response.out == '' and response.err.startswith(f'ERROR: [{code}] ')
+        assert not out.exists()
+
+
+@pytest.mark.parametrize('damage,code', [
+    ('missing index', 'GAME_DATA'),
+    ('missing bundle', 'ARCHIVE_INVALID'),
+    ('truncated bundle', 'ARCHIVE_INVALID'),
+    ('bad chunk count', 'ARCHIVE_INVALID'),
+    ('bad compression', 'ARCHIVE_INVALID'),
+    ('bad offset', 'ARCHIVE_INVALID'),
+    ('truncated lz4', 'ARCHIVE_INVALID'),
+])
+def test_damaged_bundles(installed_game, damage, code, tmp_path, capsys):
+    game, *_ = installed_game
+    data = game / 'data'
+    first = data / 'bundles.00.nxa'
+    second = data / 'bundles.01.nxa'
+    if damage == 'missing index':
+        (data / 'bundles.nxa').unlink()
+    elif damage == 'missing bundle':
+        second.unlink()
+    elif damage == 'truncated bundle':
+        second.write_bytes(second.read_bytes()[:-1])
+    elif damage == 'bad chunk count':
+        first.write_bytes(b'DSAR' + bytes(4) + b'\xff' * 4)
+    else:
+        raw = bytearray(first.read_bytes())
+        if damage == 'bad compression':
+            raw[32 + 24] = 255
+        elif damage == 'bad offset':
+            struct.pack_into('<Q', raw, 32 + 8, 2**64 - 1)
+        else:
+            raw[32 + 24] = 3
+            struct.pack_into('<I', raw, 32 + 20, 1)
+            raw[96] = 0xf0  # missing LZ4 literal-length extension
+        first.write_bytes(raw)
+    assert_rejected(installed_game, code, tmp_path, capsys)
+
+
+@pytest.mark.parametrize('damage,code', [
+    ('bad toc', 'ARCHIVE_INVALID'),
+    ('missing table', 'TABLE_MISSING'),
+    ('bad table header', 'TABLE_CHANGED'),
+    ('bad row offset', 'TABLE_CHANGED'),
+    ('unterminated row', 'TABLE_CHANGED'),
+    ('other row', 'TABLE_CHANGED'),
+    ('missing cue', 'CUE_CHANGED'),
+    ('empty cue', 'CUE_CHANGED'),
+    ('changed cue', 'CUE_CHANGED'),
+])
+def test_changed_archive_with_matching_index(installed_game, damage, code, tmp_path, capsys):
+    game, _, spec, table, cue = installed_game
+    archive = bytearray(intro.build_patch(spec, table))
+    if damage == 'bad toc':
+        archive[0] ^= 1
+    elif damage == 'missing table':
+        archive[104] ^= 1
+    elif damage == 'bad table header':
+        archive[192] ^= 1
+    elif damage == 'bad row offset':
+        struct.pack_into('<I', archive, 192 + 44, 2**32 - 1)
+    elif damage == 'unterminated row':
+        end = archive.index(cue) + len(cue)
+        archive[end:192 + len(table)] = b'x' * (192 + len(table) - end)
+    elif damage == 'other row':
+        archive[archive.index(b'untouched')] ^= 1
+    elif damage == 'missing cue':
+        archive[192 + 28] ^= 1
+    elif damage == 'empty cue':
+        archive[archive.index(cue)] = 0
+    elif damage == 'changed cue':
+        archive[archive.index(cue) + len(cue) - 1] ^= 1
+    (game / 'data' / 'bundles.00.nxa').write_bytes(make_dsar([archive[:51], archive[51:135]]))
+    (game / 'data' / 'bundles.01.nxa').write_bytes(make_dsar([archive[135:219], archive[219:]]))
+    assert_rejected(installed_game, code, tmp_path, capsys)
+
+
+def test_diagnose_includes_final_patch_validation(installed_game, tmp_path, monkeypatch, capsys):
+    def reject_patch(spec, payload):
+        raise ValueError('Final patch validation failed')
+
+    monkeypatch.setattr(intro, 'build_patch', reject_patch)
+    assert_rejected(installed_game, 'PATCH_INVALID', tmp_path, capsys)
+
+
 def only_patch_row(patch):
     assert struct.unpack_from('<4I', patch) == (0xF0000011, 1, 1, 0)
     assert struct.unpack_from('<IIQIIII', patch, 72) == (0, 0, 0x0D972BAB10B40FD3, 1, 0, 16, 64)
@@ -143,6 +255,7 @@ def test_unknown_build_fails_before_writing(installed_game, tmp_path, capsys):
     game, *_ = installed_game
     index = game / 'data' / 'bundles.nxa'
     index.write_bytes(index.read_bytes() + b'wrong version')
+    assert_diagnosis(installed_game, capsys, 'INDEX_CHANGED')
     out = tmp_path / 'no output'
     assert run(installed_game, '--out-dir', out) == 1
     assert 'Unsupported game build' in capsys.readouterr().err
@@ -165,6 +278,7 @@ def test_installed_table_conflict_or_bad_toc_blocks_generation(installed_game, k
     conflicting = game / 'data' / '1111222233334444.patch_17'
     payload = intro.build_patch(spec, table) if kind == 'same table' else b'bad TOC'
     conflicting.write_bytes(payload)
+    assert_diagnosis(installed_game, capsys, 'CONFLICT' if kind == 'same table' else 'PATCH_INVALID')
     out = tmp_path / 'no output'
     assert run(installed_game, '--out-dir', out) == 1
     assert needle in capsys.readouterr().err
@@ -182,6 +296,7 @@ def test_unrelated_installed_patch_in_same_numbered_slot_is_allowed(installed_ga
 def test_output_inside_game_is_rejected(installed_game, capsys):
     game, *_ = installed_game
     out = game / 'nested' / 'out'
+    assert_diagnosis(installed_game, capsys, 'OUTPUT_ERROR', '--out-dir', out)
     assert run(installed_game, '--out-dir', out) == 1
     assert 'outside the game' in capsys.readouterr().err
     assert not out.parent.exists()
@@ -200,7 +315,7 @@ def test_output_through_link_is_rejected(installed_game, tmp_path, capsys):
     assert list(real.iterdir()) == []
 
 
-def test_publish_race_preserves_the_other_file(installed_game, tmp_path, monkeypatch):
+def test_publish_race_preserves_the_other_file(installed_game, tmp_path, monkeypatch, capsys):
     out = tmp_path / 'output'
     other = b'created concurrently'
 
@@ -222,6 +337,7 @@ def test_publish_race_preserves_the_other_file(installed_game, tmp_path, monkeyp
         monkeypatch.setattr(os, 'link', create_before_link)
 
     assert run(installed_game, '--out-dir', out) == 1
+    assert capsys.readouterr().err.startswith('ERROR: [OUTPUT_ERROR] ')
     target = out / intro.PATCH_NAME
     assert list(out.iterdir()) == [target]
     assert target.read_bytes() == other

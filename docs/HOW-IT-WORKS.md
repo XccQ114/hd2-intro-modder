@@ -57,6 +57,20 @@ Each job gets its own output\work-<ID> and decoder directory. Cleanup and quaran
 
 ## 3. Dependency detection
 
+### Verification and recovery in v1.4.1
+
+Both the installer and the build use `tools/scripts/deps-root.ps1`. For a project on the system drive, recoverable transactions and complete installations take precedence over free space. The GUI passes the confirmed directory to the installer. Checks are read-only. Explicit downloads can recover interrupted replacements.
+
+`tools/dependencies.json` records each version, URL, SHA-256 and digest source. Downloads require HTTPS. Verification and extraction share an open file handle. Review upstream digests, package layout and tests together when updating a pin. This assumes a trusted local manifest and covers downloaded archives only.
+
+Before replacing a directory the installer flushes a journal containing the dependency type and a random identifier. It renames the current directory to a backup, then moves the verified payload into place. If the live directory is missing on retry, recovery uses the exact sibling backup referenced by that journal. Invalid journals and missing required backups stop recovery. Older backups remain untouched.
+
+`rad-preflight.ps1` uses three synthetic 720p frames with the actual encoder and flags. Only KB2n, `0x40012` and a native 3/3 decode qualify for a separate record keyed by tool and script fingerprints. Final validation still runs. A direct-input BK2 cache hit can bypass the encoder entirely.
+
+`disk-space.ps1` combines estimates per volume for work, caches, patches and ZIPs. A short audio track can produce a smaller PCM file. Before packaging, measured lengths and both 16-byte alignments determine the actual pair size. Inaccessible volumes require a manual check.
+
+Subtitle `--diagnose` prints a status code and locale. A changed index, table or target cue blocks generation. Local reports serialize only allowlisted fields. The presence of a probe record and the last probe result are separate facts.
+
 ### 3.0 Vanilla notice video (checked first, not shipped)
 `assets\83cc35d311ee2648.stream` (10.6 MB) is **game data and is not redistributed**. When it is missing, `build-mod.ps1` prints `[0] vanilla notice video (not bundled - rebuilding from your game)` and calls `tools\extract-vanilla.py`, which rebuilds it from the player's own `data\bundles.*.nxa`: read the package index inside `bundles.nxa` (a small DSAR archive) → find which `bundles.NN.nxa` holds the package and at what offset → walk the 0x20-byte chunk headers, decompressing each chunk → stitch the pieces back together. The output is byte-for-byte identical to what the game ships.
 
