@@ -1,0 +1,22 @@
+[
+  {
+    "version": "2025.05",
+    "sha256": "00df5b03a4e5a09df1d36799b512b3fef72e1027feb994b6aa20afbd27ea89f8",
+    "flags": "0x00040012"
+  },
+  {
+    "version": "2026.06",
+    "sha256": "783c15fd5b355457203fa760fc3d768b1354fc78a2c086ef82c3d3b6a9ebf810",
+    "flags": "0x00040012"
+  },
+  {
+    "version": "2026.11",
+    "sha256": "c14a2c016f7effaae511fe7c9f3472cbf6136f34b567c82377a0276ca1891c74",
+    "flags": "0x08040012"
+  },
+  {
+    "version": "2026.12",
+    "sha256": "4ff8d776859e0a48d7f0978a96cfabf4e8171d049b7fbe986dc0d8b785efb628",
+    "flags": "0x08040012"
+  }
+]

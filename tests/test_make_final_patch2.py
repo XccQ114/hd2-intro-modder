@@ -11,11 +11,15 @@ The module is loaded by path because its filename contains dashes, so a normal
 `import` statement cannot reach it. The `if __name__ == '__main__'` guard in the
 module keeps main() from running at import time.
 """
+import hashlib
 import importlib.util
+import json
 import os
 import struct
+import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -317,14 +321,14 @@ def test_short_stream_write_preserves_outputs(monkeypatch, paths, capsys, existi
 def test_invalid_staged_stream_preserves_outputs(monkeypatch, paths, capsys, existing_outputs, offset, data, error):
     verify_stream = mfp.verify_stream
 
-    def corrupt_stream_then_verify(path, length, v1_off, v2_off):
+    def corrupt_stream_then_verify(path, length, v1_off, v2_off, extended_digest=None):
         with open(path, 'r+b') as stream:
             if offset is None:
                 stream.truncate(length - 1)
             else:
                 stream.seek(v2_off + offset)
                 stream.write(data)
-        verify_stream(path, length, v1_off, v2_off)
+        verify_stream(path, length, v1_off, v2_off, extended_digest)
 
     monkeypatch.setattr(mfp, 'verify_stream', corrupt_stream_then_verify)
     assert run_exit(monkeypatch, paths) == 1
@@ -392,3 +396,177 @@ def test_output_cannot_alias_media_through_hard_link(monkeypatch, paths, capsys)
     assert 'output path matches an input file' in capsys.readouterr().out
     assert Path(paths['v1']).samefile(stream)
     assert_outputs_preserved({stream: make_bk2(V1_LEN, 0x0A)})
+
+
+# -------------------------- extended RAD path (synthetic binaries, no native execution)
+DECODE_OK = b'HD2_DECODE_OK frames=3 total=3\r\n'
+
+
+def extended_video(frame_size=16, tracks=0):
+    index_start = 0x50 + 12 * tracks
+    first = index_start + 4 * 4
+    size = first + frame_size * 3
+    data = bytearray(make_bk2(size, 0x0B))
+    struct.pack_into('<10I', data, 4, size - 8, 3, frame_size, 3, 1280, 720, 30, 1, 0x08040012, tracks)
+    struct.pack_into('<4I', data, index_start, first | 1, first + frame_size, first + 2 * frame_size, size)
+    return bytes(data)
+
+
+@pytest.fixture
+def extended(monkeypatch, tmp_path, paths):
+    encoder = tmp_path / 'radvideo64.exe'
+    encoder.write_bytes(b'synthetic encoder')
+    dll = tmp_path / 'bink2w64.dll'
+    dll.write_bytes(b'synthetic decoder')
+    verifier = tmp_path / 'binktest.exe'
+    verifier.write_bytes(b'synthetic verifier')
+    manifest = tmp_path / 'rad-builds.json'
+    row = dict(version='2026.12', sha256=hashlib.sha256(encoder.read_bytes()).hexdigest(), flags='0x08040012')
+    manifest.write_text(json.dumps([row]), encoding='utf-8')
+    monkeypatch.setattr(mfp, 'RAD_BUILDS', manifest)
+    monkeypatch.setattr(mfp, 'BINKTEST', verifier)
+    Path(paths['v2']).write_bytes(extended_video())
+    runner = Mock(return_value=subprocess.CompletedProcess([], 0, b'Decoding...\r\n' + DECODE_OK, b''))
+    monkeypatch.setattr(mfp.subprocess, 'run', runner)
+    return ['--rad-encoder', str(encoder), '--bink-dll', str(dll)], runner
+
+
+@pytest.mark.parametrize('version', ['2026.11', '2026.12'])
+@pytest.mark.parametrize('tracks', [0, 1])
+def test_verified_extended_video_is_preserved(monkeypatch, paths, existing_outputs, extended, version, tracks):
+    args, runner = extended
+    row, = json.loads(mfp.RAD_BUILDS.read_text())
+    row['version'] = version
+    mfp.RAD_BUILDS.write_text(json.dumps([row]), encoding='utf-8-sig')
+    video = extended_video(MIB, tracks)
+    source = Path(paths['v2'])
+    source.write_bytes(video)
+
+    def check_decode(command, **kwargs):
+        work = Path(kwargs['cwd'])
+        assert work != mfp.BINKTEST.parent
+        assert command == [str(work / 'binktest.exe'), str(source)]
+        assert Path(command[0]).read_bytes() == mfp.BINKTEST.read_bytes()
+        assert (work / 'bink2w64.dll').read_bytes() == Path(args[3]).read_bytes()
+        assert kwargs['capture_output'] and kwargs['timeout'] > 0
+        return runner.return_value
+
+    def bounded_open(path, mode):
+        file = open(path, mode)
+        if mode == 'rb':
+            read = file.read
+
+            def checked_read(size=-1):
+                assert 0 < size <= MIB
+                return read(size)
+
+            file.read = checked_read
+        return file
+
+    runner.side_effect = check_decode
+    monkeypatch.setattr(mfp, 'open', bounded_open, raising=False)
+    run_ok(monkeypatch, paths, args)
+    runner.assert_called_once()
+    assert not Path(runner.call_args.kwargs['cwd']).exists()
+    assert source.read_bytes() == video
+    out = Path(paths['out'])
+    assert set(out.iterdir()) == existing_outputs.keys()
+    offset, = struct.unpack_from('<I', (out / PATCH_NAME).read_bytes(), 0x02C0)
+    assert (out / (PATCH_NAME + '.stream')).read_bytes()[offset:] == video
+
+
+@pytest.mark.parametrize('case', [
+    'no-encoder', 'no-dll', 'missing-dll', 'empty-dll', 'missing-verifier', 'missing-manifest',
+    'bad-manifest', 'duplicate', 'wrong-encoder', 'short-hash', 'wrong-version', 'wrong-flags', 'override',
+])
+def test_extended_gate_rejects_missing_or_untrusted_inputs(monkeypatch, paths, existing_outputs, extended, case):
+    args, runner = extended
+    row, = json.loads(mfp.RAD_BUILDS.read_text())
+    if case == 'no-encoder':
+        args = args[2:]
+    elif case == 'no-dll':
+        args = args[:2]
+    elif case == 'missing-dll':
+        Path(args[3]).unlink()
+    elif case == 'empty-dll':
+        Path(args[3]).write_bytes(b'')
+    elif case == 'missing-verifier':
+        mfp.BINKTEST.unlink()
+    elif case == 'missing-manifest':
+        mfp.RAD_BUILDS.unlink()
+    elif case == 'bad-manifest':
+        mfp.RAD_BUILDS.write_text(json.dumps(row))
+    elif case == 'duplicate':
+        mfp.RAD_BUILDS.write_text(json.dumps([row, row]))
+    elif case == 'wrong-encoder':
+        Path(args[1]).write_bytes(b'different file, same name')
+    elif case == 'override':
+        args += ['--flags', '0x08040012']
+    else:
+        changes = {'short-hash': {'sha256': row['sha256'][:12]}, 'wrong-version': {'version': '2026.10'},
+                   'wrong-flags': {'flags': '0x00040012'}}
+        row.update(changes[case])
+        mfp.RAD_BUILDS.write_text(json.dumps([row]))
+    assert run_exit(monkeypatch, paths, args) == (2 if case == 'override' else 1)
+    runner.assert_not_called()
+    assert_outputs_preserved(existing_outputs)
+
+
+@pytest.mark.parametrize('offset,value', [
+    (0x04, 100), (0x08, 0), (0x0C, 12), (0x0C, 49), (0x10, 4), (0x14, 0), (0x18, 32768),
+    (0x1C, 0), (0x20, 0), (0x24, 0x40012), (0x24, 0x08040010), (0x24, 0x18040012),
+    (0x28, 1), (0x28, 2), (0x50, 92), (0x50, 100), (0x54, 96), (0x58, 148), (0x5C, 140),
+])
+def test_extended_header_and_index_checked_before_decode(monkeypatch, paths, existing_outputs, extended, offset, value):
+    args, runner = extended
+    video = bytearray(extended_video())
+    struct.pack_into('<I', video, offset, value)
+    Path(paths['v2']).write_bytes(video)
+    assert run_exit(monkeypatch, paths, args) == 1
+    runner.assert_not_called()
+    assert_outputs_preserved(existing_outputs)
+
+
+@pytest.mark.parametrize('code,stdout,stderr', [
+    (1, DECODE_OK, b''), (0, b'', b''), (0, b'HD2_DECODE_OK frames=2 total=3', b''),
+    (0, b'HD2_DECODE_OK frames=4 total=4', b''), (0, DECODE_OK * 2, b''),
+    (0, DECODE_OK + b'failed', b''), (0, DECODE_OK, b'HD2_DECODE_ERROR failed'),
+    (0, b'HD2_DECODE_ERROR failed\n' + DECODE_OK, b''), (None, b'', b''),
+])
+def test_extended_requires_successful_final_decode(monkeypatch, paths, existing_outputs, extended, code, stdout, stderr):
+    args, runner = extended
+    if code is None:
+        runner.side_effect = subprocess.TimeoutExpired([], 1)
+    else:
+        runner.return_value = subprocess.CompletedProcess([], code, stdout, stderr)
+    assert run_exit(monkeypatch, paths, args) == 1
+    runner.assert_called_once()
+    assert not Path(runner.call_args.kwargs['cwd']).exists()
+    assert_outputs_preserved(existing_outputs)
+
+
+@pytest.mark.parametrize('change_source', [False, True])
+def test_extended_digest_detects_same_size_changes(monkeypatch, paths, existing_outputs, extended, capsys, change_source):
+    args, runner = extended
+    verify_stream = mfp.verify_stream
+
+    def change_last_byte(path):
+        with open(path, 'r+b') as file:
+            file.seek(-1, os.SEEK_END)
+            file.write(b'X')
+
+    def change_after_decode(*args, **kwargs):
+        change_last_byte(paths['v2'])
+        return runner.return_value
+
+    def change_before_publish(path, *args):
+        change_last_byte(path)
+        verify_stream(path, *args)
+
+    if change_source:
+        runner.side_effect = change_after_decode
+    else:
+        monkeypatch.setattr(mfp, 'verify_stream', change_before_publish)
+    assert run_exit(monkeypatch, paths, args) == 1
+    assert 'video2 SHA-256 mismatch' in capsys.readouterr().out
+    assert_outputs_preserved(existing_outputs)

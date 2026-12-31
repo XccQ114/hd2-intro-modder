@@ -25,6 +25,8 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 // Version stamped into the EXE so a downloaded file can be identified from Windows Explorer
@@ -33,8 +35,8 @@ using System.Windows.Forms;
 // Global attributes must sit after the using directives and before the namespace.
 [assembly: System.Reflection.AssemblyTitle("hd2-intro-modder")]
 [assembly: System.Reflection.AssemblyProduct("hd2-intro-modder")]
-[assembly: System.Reflection.AssemblyVersion("1.4.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.4.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.4.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.4.2.0")]
 
 namespace Hd2IntroModder
 {
@@ -116,6 +118,9 @@ namespace Hd2IntroModder
         private string cacheScriptPath = "";
         private Process proc;
         private bool cacheBusy;
+        private int checkGeneration;
+        private bool radAdvisory;
+        private string dependencyStatus = "就绪";
         private volatile bool skippedVideoCheck;
 
         private const int MaxLogChars = 400000;   // keep the RichTextBox responsive
@@ -134,7 +139,7 @@ namespace Hd2IntroModder
 
         public MainForm()
         {
-            Text = "hd2-intro-modder 1.4.1 - HD2 intro mod generator";
+            Text = "hd2-intro-modder 1.4.2 - HD2 intro mod generator";
             ClientSize = new Size(860, 640);
             MinimumSize = new Size(720, 500);
             StartPosition = FormStartPosition.CenterScreen;
@@ -239,7 +244,7 @@ namespace Hd2IntroModder
             Controls.Add(btnDeps);
 
             lblStatus = new Label();
-            lblStatus.Text = "就绪";
+            lblStatus.Text = dependencyStatus;
             lblStatus.Location = new Point(502, 210);
             lblStatus.AutoSize = true;
             lblStatus.Font = new Font(SystemFonts.MessageBoxFont, FontStyle.Bold);
@@ -390,59 +395,57 @@ namespace Hd2IntroModder
         private void CheckDepsQuietly()
         {
             string depsScript = Path.Combine(Path.Combine(rootDir, "tools"), "deps.ps1");
-            if (!File.Exists(depsScript)) return;
+            int generation = ++checkGeneration;
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
                 List<DepInfo> list = DepsForm.QueryDeps(depsScript);
-                bool failed = list == null || list.Count == 0;
-                int missing = 0;
-                int missingAuto = 0;
-                foreach (DepInfo d in list ?? new List<DepInfo>())
-                {
-                    if (!d.Installed)
-                    {
-                        missing++;
-                        if (d.Auto) missingAuto++;
-                    }
-                }
                 try
                 {
                     BeginInvoke(new Action(delegate
                     {
-                        if (failed)
-                        {
-                            btnDeps.Text = "依赖检查 (检测失败)";
-                            btnDeps.ForeColor = Color.Firebrick;
-                        }
-                        else if (missing == 0)
-                        {
-                            btnDeps.Text = "依赖检查 (齐全)";
-                            btnDeps.ForeColor = SystemColors.ControlText;
-                        }
-                        else
-                        {
-                            btnDeps.Text = "依赖检查 (" + missing + " 项缺失)";
-                            btnDeps.ForeColor = Color.Firebrick;
-                            if (proc == null && (lblStatus.Text == "就绪" ||
-                                lblStatus.Text.StartsWith("缺少 ", StringComparison.Ordinal)))
-                            {
-                                lblStatus.Text = "缺少 " + missing + " 项依赖";
-                                lblHint.Text = missingAuto > 0
-                                    ? "有 " + missingAuto + " 项可以由本程序代为下载：请点「依赖检查」。"
-                                    : "请点「依赖检查」查看缺什么以及在哪里获取。";
-                            }
-                        }
+                        if (generation == checkGeneration) ShowDependencySummary(list);
                     }));
                 }
-                catch { }
+                catch (InvalidOperationException) { }
             });
+        }
+
+        private void ShowDependencySummary(List<DepInfo> list)
+        {
+            int missing = list == null ? 0 : list.FindAll(d => !d.Installed).Count;
+            DepInfo rad = list == null ? null : list.Find(d => d.Id == "radvideo64");
+            bool warning = rad != null && rad.Installed && rad.RadStatus != "VERIFIED";
+            radAdvisory = warning && missing == 0 && radStatus.Length == 0;
+            bool incompatible = radAdvisory && rad.RadStatus == "INCOMPATIBLE";
+            string state = "已安装";
+            if (list == null) state = "检测失败";
+            else if (missing != 0) state = missing + " 项缺失";
+            else if (radAdvisory) state = incompatible ? "RAD 不兼容"
+                : rad.RadStatus == "EXTENDED" ? "RAD 扩展格式" : "RAD 待预检";
+            btnDeps.Text = "依赖检查 (" + state + ")";
+            btnDeps.ForeColor = list == null || missing != 0 || incompatible
+                ? Color.Firebrick : radAdvisory ? Color.SaddleBrown : SystemColors.ControlText;
+
+            // A delayed startup check must never overwrite the current build or its preflight.
+            if (proc != null || !btnDeps.Enabled || radStatus.Length != 0 || lblStatus.Text != dependencyStatus) return;
+            dependencyStatus = list == null ? "依赖检测失败"
+                : missing != 0 ? "缺少 " + missing + " 项依赖"
+                : warning ? state : "已找到全部依赖";
+            lblStatus.Text = dependencyStatus;
+            lblHint.Text = list == null ? "依赖检测失败，请打开「依赖检查」重试。"
+                : warning && rad.RadStatus == "EXTENDED" && list.Exists(d => d.Id == "binkdll" && !d.Installed)
+                    ? "未找到游戏的 bink2w64.dll，请检查游戏路径。RAD 扩展格式即使自备 WEM 也须逐帧验证。"
+                : missing != 0 && !warning ? "请点「依赖检查」查看缺少的依赖和获取方式。"
+                : DepsForm.RadSummary(rad);
         }
 
         private void OpenDeps()
         {
             string depsScript = Path.Combine(Path.Combine(rootDir, "tools"), "deps.ps1");
+            ++checkGeneration;
             if (!File.Exists(depsScript))
             {
+                ShowDependencySummary(null);
                 MessageBox.Show(this, "找不到 tools\\deps.ps1。\r\n请确认使用的是完整发布包。", "缺少文件",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
@@ -619,10 +622,16 @@ namespace Hd2IntroModder
             if (rad.Success)
             {
                 radStatus = rad.Groups[1].Value;
+                if (radAdvisory)
+                {
+                    radAdvisory = false;
+                    btnDeps.Text = "依赖检查 (已安装)";
+                    btnDeps.ForeColor = SystemColors.ControlText;
+                }
                 switch (radStatus)
                 {
                     case "RUN": lblHint.Text = "正在测试 RAD 编码兼容性 / Testing RAD encoding…"; break;
-                    case "FAIL": lblHint.Text = "RAD 预检失败，请检查编码器 / RAD preflight failed. Check the encoder."; break;
+                    case "FAIL": lblHint.Text = "RAD 预检失败，请检查编码器和游戏的 bink2w64.dll / RAD preflight failed. Check the log."; break;
                     case "HEADER_ONLY": lblHint.Text = "RAD 仅验证文件头 / RAD header only. Decoder unavailable."; break;
                     default: lblHint.Text = "RAD 预检通过 / RAD preflight passed"; break;
                 }
@@ -651,6 +660,11 @@ namespace Hd2IntroModder
             {
                 lblStatus.Text = "已生成，未验证视频";
                 lblHint.Text = "未找到游戏的 bink2w64.dll，跳过了全帧校验。请检查游戏路径后重新生成。";
+            }
+            else if (exitCode == 0 && radStatus == "HEADER_ONLY")
+            {
+                lblStatus.Text = "已生成，预检仅验证文件头";
+                lblHint.Text = "RAD 预检缺少解码器 / RAD preflight checked the header only.";
             }
             else if (exitCode == 0)
             {
@@ -1459,6 +1473,8 @@ namespace Hd2IntroModder
         public string Url = "";
         public string Path = "";
         public string[] Sources = new string[0];
+        public string RadVersion = "unknown";
+        public string RadStatus = "UNTESTED";
     }
 
     /// <summary>
@@ -1482,6 +1498,9 @@ namespace Hd2IntroModder
         private Process proc;
         private List<DepInfo> deps = new List<DepInfo>();
         private string depsRoot = "";
+        private const int CheckTimeoutMs = 30000;
+        private readonly CancellationTokenSource checks = new CancellationTokenSource();
+        private bool busy;
 
         public DepsForm(string depsScriptPath, string projectRootDir)
         {
@@ -1496,23 +1515,26 @@ namespace Hd2IntroModder
             ShowInTaskbar = false;
 
             Label l1 = new Label();
-            l1.Text = "生成一个游戏内可用的 mod 需要以下依赖。标记为「可代下载」的项，"
-                + "在你确认后由本程序下载并解压到下面的目录，解压前校验 SHA256。";
+            l1.Text = "下载 RAD 前请保留可用版本。兼容性以生成时的实际预检为准。\r\n"
+                + "勾选可代下载的依赖并确认后，程序会下载到下方目录，解压前校验 SHA256。";
             l1.Location = new Point(14, 12);
-            l1.Size = new Size(852, 32);
+            l1.Size = new Size(852, 40);
             l1.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(l1);
 
             lblRoot = new Label();
             lblRoot.Text = "下载目录：检测中...";
-            lblRoot.Location = new Point(14, 46);
-            lblRoot.AutoSize = true;
+            lblRoot.Location = new Point(14, 52);
+            lblRoot.Size = new Size(852, 22);
+            lblRoot.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            lblRoot.AutoEllipsis = true;
+            lblRoot.UseMnemonic = false;
             lblRoot.ForeColor = SystemColors.GrayText;
             Controls.Add(lblRoot);
 
             grid = new DataGridView();
-            grid.Location = new Point(14, 70);
-            grid.Size = new Size(852, 236);
+            grid.Location = new Point(14, 76);
+            grid.Size = new Size(852, 230);
             grid.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             grid.AllowUserToAddRows = false;
             grid.AllowUserToDeleteRows = false;
@@ -1540,7 +1562,7 @@ namespace Hd2IntroModder
             DataGridViewTextBoxColumn cState = new DataGridViewTextBoxColumn();
             cState.Name = "state";
             cState.HeaderText = "状态";
-            cState.Width = 70;
+            cState.Width = 104;
             cState.ReadOnly = true;
             grid.Columns.Add(cState);
 
@@ -1607,6 +1629,7 @@ namespace Hd2IntroModder
             lblDetail.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             lblDetail.ForeColor = SystemColors.GrayText;
             lblDetail.Text = "";
+            lblDetail.UseMnemonic = false;
             Controls.Add(lblDetail);
 
             txtLog = new TextBox();
@@ -1627,6 +1650,9 @@ namespace Hd2IntroModder
             DpiLayout.Apply(this);
             Resize += delegate { ReflowDetail(); };
             Load += delegate { RunCheck(); };
+            // Only stop the download once closing is final. Dispose may also run directly.
+            FormClosed += delegate { StopHelpers(); };
+            Disposed += delegate { StopHelpers(); checks.Dispose(); };
         }
 
         /// <summary>
@@ -1666,82 +1692,83 @@ namespace Hd2IntroModder
             DialogResult r = MessageBox.Show(this,
                 "依赖下载仍在进行。强行关闭会中断下载，可能需要重试。确定关闭吗？",
                 "下载进行中", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
-            if (r != DialogResult.Yes) { e.Cancel = true; return; }
-            try { proc.Kill(); } catch { }
+            if (r != DialogResult.Yes) e.Cancel = true;
+        }
+
+        private void StopHelpers()
+        {
+            if (!checks.IsCancellationRequested) checks.Cancel();
+            StopDownload();
+        }
+
+        private void StopDownload()
+        {
+            Process child = proc;
+            if (child == null) return;
+            proc = null;
+            StopProcess(child);
+            child.Dispose();
         }
 
         // ------------------------------------------------------------ ps helpers
 
-        private string PsArguments(string tail)
+        private static string PsArguments(string script, string tail)
         {
-            return "-NoProfile -ExecutionPolicy Bypass -File \"" + depsScript + "\" " + tail;
+            return "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script + "\" " + tail;
         }
 
-        /// <summary>Runs deps.ps1 synchronously and returns its stdout lines.</summary>
-        private List<string> RunSync(string tail)
+        // Called only on worker threads. Bound the process AND pipe drain: a descendant
+        // can hold an inherited handle open after PowerShell itself exits.
+        private static string[] RunSync(string script, string tail, int timeoutMs, CancellationToken cancel)
         {
-            List<string> lines = new List<string>();
-            ProcessStartInfo psi = new ProcessStartInfo("powershell.exe", PsArguments(tail));
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.RedirectStandardInput = true;
-            psi.RedirectStandardOutput = true;
-            psi.RedirectStandardError = true;
-            Encoding enc = MainForm.ConsoleEncoding();
-            psi.StandardOutputEncoding = enc;
-            psi.StandardErrorEncoding = enc;
-            Process p = new Process();
-            p.StartInfo = psi;
-            try
+            cancel.ThrowIfCancellationRequested();
+            var start = CacheControl.PowerShellStartInfo(PsArguments(script, tail));
+            start.FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+            using (var child = new Process { StartInfo = start })
             {
-                p.Start();
-                try { p.StandardInput.Close(); } catch { }
-                string stdout = p.StandardOutput.ReadToEnd();
-                p.WaitForExit();
-                foreach (string s in stdout.Split('\n'))
+                child.Start();
+                try
                 {
-                    string t = s.TrimEnd('\r');
-                    if (t.Length > 0) lines.Add(t);
+                    using (cancel.Register(() => StopProcess(child)))
+                    {
+                        cancel.ThrowIfCancellationRequested();
+                        var timer = Stopwatch.StartNew();
+                        child.StandardInput.Close();
+                        var output = child.StandardOutput.ReadToEndAsync();
+                        var errors = child.StandardError.ReadToEndAsync();
+                        if (!child.WaitForExit(timeoutMs) || !Task.WaitAll(new Task[] { output, errors },
+                            Math.Max(0, timeoutMs - (int)timer.ElapsedMilliseconds), cancel))
+                            throw new TimeoutException("检测超时 / Check timed out");
+                        cancel.ThrowIfCancellationRequested();
+                        if (child.ExitCode != 0)
+                        {
+                            string detail = errors.Result.Trim();
+                            if (detail.Length > 500) detail = detail.Substring(0, 500) + "...";
+                            throw new IOException("PowerShell exit " + child.ExitCode + " " + detail);
+                        }
+                        return output.Result.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                    }
                 }
+                finally { StopProcess(child); }
             }
-            catch (Exception ex)
-            {
-                lines.Add("[ERROR] " + ex.Message);
-            }
-            finally
-            {
-                try { p.Dispose(); } catch { }
-            }
-            return lines;
         }
 
-        /// <summary>Static variant used by the main window for its quiet startup check.</summary>
+        private static void StopProcess(Process child)
+        {
+            try { if (!child.HasExited) child.Kill(); }
+            catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception) { } // Exited between HasExited and Kill.
+        }
+
+        private static List<DepInfo> ReadCheck(string script, string[] roots, int timeoutMs, CancellationToken cancel)
+        {
+            return ParseDeps(RunSync(script, "-Check -Lines", timeoutMs, cancel), roots);
+        }
+
         public static List<DepInfo> QueryDeps(string depsScriptPath)
         {
-            try
-            {
-                ProcessStartInfo psi = new ProcessStartInfo("powershell.exe",
-                    "-NoProfile -ExecutionPolicy Bypass -File \"" + depsScriptPath + "\" -Check -Lines");
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.RedirectStandardInput = true;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
-                Encoding enc = MainForm.ConsoleEncoding();
-                psi.StandardOutputEncoding = enc;
-                psi.StandardErrorEncoding = enc;
-                using (var p = new Process { StartInfo = psi })
-                {
-                    p.Start();
-                    p.StandardInput.Close();
-                    p.BeginErrorReadLine();
-                    string stdout = p.StandardOutput.ReadToEnd();
-                    p.WaitForExit();
-                    if (p.ExitCode != 0) return null;
-                    return ParseDeps(stdout.Split('\n'), null);
-                }
-            }
-            catch { return null; }
+            try { return ReadCheck(depsScriptPath, new string[2], CheckTimeoutMs, CancellationToken.None); }
+            catch (Exception) { return null; }
         }
 
         private static Dictionary<string, string> ParseFields(string line)
@@ -1776,6 +1803,8 @@ namespace Hd2IntroModder
         private static DepInfo ParseDepLine(string line)
         {
             Dictionary<string, string> f = ParseFields(line);
+            if (Field(f, "installed") != "0" && Field(f, "installed") != "1")
+                throw new InvalidDataException("依赖状态无效 / Invalid dependency status");
             DepInfo d = new DepInfo();
             d.Id = Field(f, "id") ?? "";
             d.Name = Field(f, "name") ?? "";
@@ -1786,6 +1815,17 @@ namespace Hd2IntroModder
             d.Url = Field(f, "url") ?? "";
             d.Path = ReadPath(f, "path");
             if (f.ContainsKey("path64") && d.Path.Length == 0) d.Installed = false;
+            if (d.Id == "radvideo64" && d.Installed)
+            {
+                string version = Field(f, "radVersion") ?? "";
+                if (System.Text.RegularExpressions.Regex.IsMatch(version,
+                    @"\A[0-9]{4}\.(?:0[1-9]|1[0-2])(?:\.[0-9]{1,5}){0,2}\z"))
+                {
+                    d.RadVersion = version;
+                    string status = Field(f, "radStatus");
+                    if (status == "VERIFIED" || status == "EXTENDED" || status == "INCOMPATIBLE") d.RadStatus = status;
+                }
+            }
             string sources = Field(f, "sources");
             if (sources != null && sources.Length > 0) d.Sources = sources.Split(';');
             return d;
@@ -1802,13 +1842,19 @@ namespace Hd2IntroModder
 
         private static List<DepInfo> ParseDeps(string[] lines, string[] rootOut)
         {
-            List<DepInfo> list = new List<DepInfo>();
-            foreach (string raw in lines)
+            // Require the whole checklist before publishing any row or download path.
+            var expected = new HashSet<string> { "radvideo64", "python", "ffmpeg", "wwise", "binkdll" };
+            var list = new List<DepInfo>();
+            if (lines.Length != expected.Count + 1 || !lines[0].StartsWith("CHECK|", StringComparison.Ordinal))
+                throw new InvalidDataException("依赖清单不完整 / Incomplete dependency list");
+            ParseCheckLine(lines[0], rootOut);
+            for (int i = 1; i < lines.Length; ++i)
             {
-                string line = raw.TrimEnd('\r');
-                if (line.Length == 0) continue;
-                if (line.StartsWith("DEP|")) list.Add(ParseDepLine(line));
-                else if (line.StartsWith("CHECK|") && rootOut != null) ParseCheckLine(line, rootOut);
+                DepInfo d = ParseDepLine(lines[i]);
+                if (!lines[i].StartsWith("DEP|", StringComparison.Ordinal) || !expected.Remove(d.Id)
+                    || (d.Installed && String.IsNullOrWhiteSpace(d.Path)))
+                    throw new InvalidDataException("依赖清单无效 / Invalid dependency list");
+                list.Add(d);
             }
             return list;
         }
@@ -1833,11 +1879,10 @@ namespace Hd2IntroModder
         {
             switch (id)
             {
-                case "radvideo64": return "必需：把视频压成游戏能读的 Bink 格式（bink2c）。缺少则无法生成。";
                 case "python": return "必需：使用 Python 3.8+ 打包 patch 容器。免安装版即可，本项目脚本只用标准库。";
                 case "ffmpeg": return "必需，用于读取视频信息、调整画面比例和帧率，并从源文件提取音轨。";
                 case "wwise": return "必需：把视频音轨转成游戏读取的 .wem。若你已有现成 wem，可用「现成 wem」栏跳过。";
-                case "binkdll": return "用于打包前逐帧解码视频。自备 WEM 时若缺少此文件，会明确提示已跳过校验。";
+                case "binkdll": return "打包前用于逐帧验证视频。RAD 扩展格式必须使用此 DLL，自备 WEM 也不能跳过验证。";
             }
             return "";
         }
@@ -1847,7 +1892,7 @@ namespace Hd2IntroModder
             switch (id)
             {
                 case "radvideo64":
-                    return "商业软件（可免费使用）。官方只提供安装程序，无法代下载。装完重开本窗口即可识别。";
+                    return "请保留可用版本。需手动安装，安装后点「刷新」。";
                 case "python":
                     return "可代下载：官方免安装版（约 11 MB），解压即用，不写注册表。";
                 case "ffmpeg":
@@ -1862,37 +1907,118 @@ namespace Hd2IntroModder
 
         private static string ZhState(DepInfo d)
         {
+            if (d.Id == "radvideo64" && d.Installed)
+            {
+                if (d.RadStatus == "INCOMPATIBLE") return "已测不兼容";
+                if (d.RadStatus == "VERIFIED") return "已测兼容";
+                if (d.RadStatus == "EXTENDED") return "扩展格式";
+                return "待预检";
+            }
             if (d.Installed) return "已安装";
             return d.Auto ? "缺失" : "缺失(需手动)";
         }
 
+        internal static string RadSummary(DepInfo rad)
+        {
+            if (rad == null || !rad.Installed) return "未找到 RAD 编码器。安装后仍需预检。";
+            string version = rad.RadVersion == "unknown" ? "版本未知" : rad.RadVersion;
+            string summary = "RAD " + version + " · " + ZhState(rad) + "。";
+            if (rad.RadStatus == "EXTENDED")
+                summary += "须用游戏的 bink2w64.dll 逐帧验证，自备 WEM 也不例外。";
+            return summary + "生成时以实际预检为准。";
+        }
+
         // ------------------------------------------------------------ actions
+
+        private void SetBusy(bool value)
+        {
+            busy = value;
+            btnRefresh.Enabled = !busy;
+            btnTest.Enabled = !busy && deps.Count != 0;
+            btnDownload.Enabled = !busy && depsRoot.Length != 0;
+            grid.Enabled = !busy;
+        }
+
+        private void ResetCheck(string message)
+        {
+            deps.Clear();
+            depsRoot = "";
+            grid.Rows.Clear();
+            lblDetail.Text = "";
+            ReflowDetail();
+            lblRoot.Text = message;
+        }
 
         private void RunCheck()
         {
-            btnRefresh.Enabled = false;
-            LogLine("$ deps.ps1 -Check -Lines");
-            string[] rootOut = new string[2];
-            List<string> lines = RunSync("-Check -Lines");
-            deps = ParseDeps(lines.ToArray(), rootOut);
-            depsRoot = ValidateDownloadRoot(rootOut[0]);
-            lblRoot.Text = "下载目录未知或不可用，请刷新依赖检查。 / Refresh the dependency check.";
-            if (deps.Count == 0)
+            RunQuery(false, CheckTimeoutMs);
+        }
+
+        private void RunQuery(bool probe, int timeoutMs)
+        {
+            if (busy) return;
+            SetBusy(true);
+            if (probe)
             {
-                grid.Rows.Clear();
-                LogLine("没有解析到任何依赖信息。请确认 tools\\deps.ps1 存在且可运行。");
-                foreach (string l in lines) LogLine(l);
+                foreach (DataGridViewRow row in grid.Rows) row.Cells["reach"].Value = "";
+                LogLine("$ deps.ps1 -TestSources -Lines （每个地址最多等待 25 秒）");
             }
             else
             {
-                if (depsRoot.Length != 0)
-                    lblRoot.Text = "下载目录：" + depsRoot + (rootOut[1] != null && rootOut[1].Length > 0 ? "    （已定位游戏：" + rootOut[1] + "）" : "");
-                FillGrid();
-                int missing = 0;
-                foreach (DepInfo d in deps) if (!d.Installed) missing++;
-                LogLine(missing == 0 ? "全部依赖已就绪。" : ("有 " + missing + " 项依赖缺失。"));
+                ResetCheck("正在检测依赖…");
+                LogLine("$ deps.ps1 -Check -Lines");
             }
-            btnRefresh.Enabled = true;
+
+            CancellationToken cancel = checks.Token;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                Action apply;
+                try
+                {
+                    if (probe)
+                    {
+                        string[] lines = RunSync(depsScript, "-TestSources -Lines", timeoutMs, cancel);
+                        apply = delegate { ShowProbes(lines); };
+                    }
+                    else
+                    {
+                        var roots = new string[2];
+                        var list = ReadCheck(depsScript, roots, timeoutMs, cancel);
+                        apply = delegate { ShowCheck(list, roots); };
+                    }
+                }
+                catch (Exception ex) { apply = delegate { ReportFailure(probe, ex); }; }
+                if (cancel.IsCancellationRequested) return;
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        if (IsDisposed || cancel.IsCancellationRequested) return;
+                        try { apply(); }
+                        catch (Exception ex) { ReportFailure(probe, ex); }
+                        finally { SetBusy(false); }
+                    }));
+                }
+                catch (InvalidOperationException) { } // Closed before the query finished.
+            });
+        }
+
+        private void ReportFailure(bool probe, Exception ex)
+        {
+            if (!probe) ResetCheck("依赖检测失败，请刷新重试。 / Dependency check failed.");
+            LogLine((probe ? "[ERROR] 下载源检测失败 / Probe failed: " : "[ERROR] 依赖检测失败 / Check failed: ") + ex.Message);
+        }
+
+        private void ShowCheck(List<DepInfo> list, string[] roots)
+        {
+            deps = list;
+            depsRoot = ValidateDownloadRoot(roots[0]);
+            lblRoot.Text = depsRoot.Length == 0 ? "下载目录不可用，请刷新依赖检查。 / Refresh the dependency check."
+                : "下载目录：" + depsRoot + (String.IsNullOrEmpty(roots[1]) ? "" : "    （已定位游戏：" + roots[1] + "）");
+            FillGrid();
+            int missing = deps.FindAll(d => !d.Installed).Count;
+            string summary = missing == 0 ? "已找到全部依赖。" : ("有 " + missing + " 项依赖缺失。");
+            LogLine(summary + " " + RadSummary(deps.Find(d => d.Id == "radvideo64")));
         }
 
         private void FillGrid()
@@ -1902,10 +2028,12 @@ namespace Hd2IntroModder
             {
                 int idx = grid.Rows.Add();
                 DataGridViewRow row = grid.Rows[idx];
-                row.Cells["name"].Value = ZhName(d.Id);
-                row.Cells["state"].Value = ZhState(d);
-                if (d.Installed) row.Cells["state"].Style.ForeColor = Color.ForestGreen;
-                else row.Cells["state"].Style.ForeColor = Color.Firebrick;
+                bool rad = d.Id == "radvideo64";
+                string version = d.RadVersion == "unknown" ? "未知" : d.RadVersion;
+                row.Cells["name"].Value = ZhName(d.Id) + (rad && d.Installed ? "\r\n文件版本 " + version : "");
+                row.Cells["state"].Value = (rad && d.Installed ? "已安装\r\n" : "") + ZhState(d);
+                row.Cells["state"].Style.ForeColor = !d.Installed || d.RadStatus == "INCOMPATIBLE" ? Color.Firebrick
+                    : rad && d.RadStatus != "VERIFIED" ? Color.SaddleBrown : Color.ForestGreen;
                 row.Cells["pick"].Value = false;
                 row.Cells["pick"].ReadOnly = !d.Auto || d.Installed;
                 string url = d.Url;
@@ -1922,6 +2050,7 @@ namespace Hd2IntroModder
                 row.Tag = d;
             }
             if (grid.Rows.Count > 0) grid.Rows[0].Selected = true;
+            ShowDetail();
         }
 
         private void ShowDetail()
@@ -1929,7 +2058,9 @@ namespace Hd2IntroModder
             if (grid.SelectedRows.Count == 0) { lblDetail.Text = ""; return; }
             DepInfo d = grid.SelectedRows[0].Tag as DepInfo;
             if (d == null) { lblDetail.Text = ""; return; }
-            string s = ZhCondition(d.Id);
+            string s = d.Id == "radvideo64" ? RadSummary(d) : ZhCondition(d.Id);
+            if (d.RadStatus == "INCOMPATIBLE")
+                s += " 可改用来源可信、已测兼容的 2025.05 或 2026.06 构建。";
             if (d.Installed && d.Path.Length > 0) s = s + "\r\n已找到：" + d.Path;
             lblDetail.Text = s + "\r\n" + ZhNote(d.Id, d.Path);
             ReflowDetail();
@@ -1959,31 +2090,52 @@ namespace Hd2IntroModder
             {
                 DepInfo d = row.Tag as DepInfo;
                 if (d == null || !byId.ContainsKey(d.Id)) continue;
-                row.Cells["reach"].Value = byId[d.Id][0];
-                bool any = false;
-                foreach (string t in byId[d.Id])
-                    if (IsReachable(t)) any = true;
-                row.Cells["reach"].Style.ForeColor = any ? Color.ForestGreen : Color.Firebrick;
+                row.Cells["reach"].Value = string.Join("\r\n", byId[d.Id].ToArray());
+                row.Cells["reach"].Style.ForeColor = byId[d.Id].Exists(IsReachable) ? Color.ForestGreen : Color.Firebrick;
             }
+        }
+
+        private List<string> ProbeTargets()
+        {
+            var targets = new List<string>();
+            foreach (DepInfo d in deps)
+            {
+                if (d.Auto && d.Sources.Length != 0)
+                    foreach (string url in d.Sources) targets.Add(d.Id + "|download|" + url);
+                else if (d.Url.Length != 0) targets.Add(d.Id + "|info|" + d.Url);
+            }
+            return targets;
         }
 
         private void RunTestSources()
         {
-            btnTest.Enabled = false;
-            LogLine("");
-            LogLine("$ deps.ps1 -TestSources -Lines  （逐个探测下载源，可能要等十几秒）");
-            List<string> lines = RunSync("-TestSources -Lines");
+            // deps.ps1 probes each URL serially, with a 25-second curl deadline.
+            RunQuery(true, CheckTimeoutMs + 25000 * ProbeTargets().Count);
+        }
+
+        private void ShowProbes(string[] lines)
+        {
+            var expected = ProbeTargets();
+            if (expected.Count == 0 || lines.Length != expected.Count)
+                throw new InvalidDataException("探测结果不完整 / Incomplete probe results");
+            foreach (string line in lines)
+            {
+                var f = ParseFields(line);
+                string key = Field(f, "id") + "|" + Field(f, "kind") + "|" + Field(f, "url");
+                if (!line.StartsWith("SRC|", StringComparison.Ordinal) || !expected.Remove(key)
+                    || (Field(f, "ok") != "1" && Field(f, "ok") != "0"))
+                    throw new InvalidDataException("探测结果无效 / Invalid probe results");
+            }
             int ok = 0, fail = 0;
             Dictionary<string, List<string>> byId = new Dictionary<string, List<string>>();
             foreach (string line in lines)
             {
-                if (line.StartsWith("SRC|")) ReportProbe(line, byId, ref ok, ref fail);
+                ReportProbe(line, byId, ref ok, ref fail);
             }
             ApplyReachability(byId);
             LogLine("探测完成：可达 " + ok + " 个，不可达 " + fail + " 个。");
             if (ok == 0 && fail > 0)
                 LogLine("清单中的下载源均不可达，请检查网络或稍后重试。");
-            btnTest.Enabled = true;
         }
 
         private string ValidateDownloadRoot(string value)
@@ -2082,8 +2234,8 @@ namespace Hd2IntroModder
 
         private void StartStream(string tail)
         {
-            if (proc != null && !proc.HasExited) return;
-            string arguments = PsArguments(tail);
+            if (proc != null) return;
+            string arguments = PsArguments(depsScript, tail);
             ProcessStartInfo psi = new ProcessStartInfo("powershell.exe", arguments);
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
@@ -2100,43 +2252,64 @@ namespace Hd2IntroModder
 
             try
             {
-                proc = new Process();
-                proc.StartInfo = psi;
-                proc.EnableRaisingEvents = true;
-                proc.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+                Process child = new Process();
+                proc = child;
+                child.StartInfo = psi;
+                child.EnableRaisingEvents = true;
+                int streams = 2;
+                var drained = new TaskCompletionSource<bool>();
+                DataReceivedEventHandler received = delegate(object s, DataReceivedEventArgs e)
                 {
-                    if (e.Data != null) LogLine(e.Data);
+                    if (e.Data != null) PostDownload(child, delegate { LogLine(e.Data); });
+                    else if (Interlocked.Decrement(ref streams) == 0) drained.TrySetResult(true);
                 };
-                proc.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
+                child.OutputDataReceived += received;
+                child.ErrorDataReceived += received;
+                child.Exited += async delegate
                 {
-                    if (e.Data != null) LogLine(e.Data);
-                };
-                proc.Exited += delegate(object s, EventArgs e)
-                {
-                    int code = -1;
-                    try { code = proc.ExitCode; } catch { }
-                    BeginInvoke(new Action(delegate
+                    // Queue both streams' final lines before the result, but don't hang
+                    // if a descendant inherited a pipe. HasExited can fire on the UI thread.
+                    await Task.WhenAny(drained.Task, Task.Delay(2000)).ConfigureAwait(false);
+                    PostDownload(child, delegate
                     {
-                        btnDownload.Enabled = true;
-                        btnTest.Enabled = true;
+                        int code = -1;
+                        try { code = child.ExitCode; }
+                        catch (InvalidOperationException) { }
+                        catch (System.ComponentModel.Win32Exception) { }
+                        StopDownload();
+                        SetBusy(false);
                         LogLine("");
-                        LogLine(code == 0 ? "下载流程结束。请点「刷新」重新检测依赖。" : ("下载结束，退出码 " + code + "。"));
+                        LogLine(code == 0 ? "下载流程结束，正在重新检测依赖。" : ("下载结束，退出码 " + code + "。"));
                         RunCheck();
-                    }));
+                    });
                 };
-                proc.Start();
-                try { proc.StandardInput.Close(); } catch { }
-                proc.BeginOutputReadLine();
-                proc.BeginErrorReadLine();
-                btnDownload.Enabled = false;
-                btnTest.Enabled = false;
+                child.Start();
+                try { child.StandardInput.Close(); } catch { }
+                child.BeginOutputReadLine();
+                child.BeginErrorReadLine();
+                SetBusy(true);
             }
             catch (Exception ex)
             {
                 LogLine("[ERROR] 无法启动 PowerShell: " + ex.Message);
-                btnDownload.Enabled = true;
-                btnTest.Enabled = true;
+                StopDownload();
+                SetBusy(false);
             }
+        }
+
+        // The form can close both before posting and while a callback is queued.
+        // Only the UI thread owns proc and can decide whether this child is still current.
+        private void PostDownload(Process child, Action update)
+        {
+            try
+            {
+                BeginInvoke(new Action(delegate
+                {
+                    if (Disposing || IsDisposed || proc != child) return;
+                    update();
+                }));
+            }
+            catch (InvalidOperationException) { } // Window handle already gone.
         }
 
         /// <summary>
@@ -2151,11 +2324,6 @@ namespace Hd2IntroModder
 
         private void LogLine(string line)
         {
-            if (txtLog.InvokeRequired)
-            {
-                try { txtLog.BeginInvoke(new Action<string>(LogLine), line); } catch { }
-                return;
-            }
             txtLog.AppendText(line + "\r\n");
             txtLog.SelectionStart = txtLog.TextLength;
             txtLog.ScrollToCaret();

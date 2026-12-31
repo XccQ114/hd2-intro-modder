@@ -48,7 +48,7 @@ function Wait-Fixture($Run,[string]$Name,[int]$Expected=0) {
 try {
     [void][IO.Directory]::CreateDirectory($root)
     foreach ($f in 'build-mod.ps1','assets\9ba626afa44a3aa3.patch_0','src\make-final-patch2.py',
-        'tools\encode.ps1','tools\cache-control.ps1','tools\scripts\cache.ps1','tools\scripts\media.ps1',
+        'tools\encode.ps1','tools\rad-builds.json','tools\cache-control.ps1','tools\scripts\cache.ps1','tools\scripts\media.ps1',
         'tools\scripts\encoder.ps1','tools\scripts\deps-root.ps1','tools\scripts\disk-space.ps1','tools\scripts\rad-preflight.ps1',
         'tools\scripts\python-runtime.ps1','tools\binktest\binktest.exe') {
         $dest=Join-Path $root $f

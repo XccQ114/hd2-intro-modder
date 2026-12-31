@@ -1,14 +1,16 @@
 # hd2-intro-modder
 
-> **工具版本 v1.4.1**｜ 变更历史见 [CHANGELOG.md](CHANGELOG.md)
+> **工具版本 v1.4.2**｜ 变更历史见 [CHANGELOG.md](CHANGELOG.md)
 
 把一段 MP4 打包成《绝地潜兵 2》开场动画替换 mod（一条命令）。
 
 ## 环境依赖
 
+> **下载 RAD 前请保留可用的编码器。** 2025.05 和 2026.06 沿用原有流程。v1.4.2 支持实测的 **2026.11 和 2026.12** 构建。两版均已在《绝地潜兵 2》Steam Build 27243501 中正常播放开场并自然进入标题页。使用新版请先在「依赖检查」中确认显示「扩展格式」，并确保工具能找到游戏目录。
+
 | 依赖 | 自动? | 获取 |
 |---|---|---|
-| RAD Video Tools (radvideo64.exe) | 仅检测 | https://www.radgametools.com/bnkdown.htm |
+| RAD Video Tools (radvideo64.exe) | 仅检测，**`EXTENDED` 需要游戏 DLL** | https://www.radgametools.com/bnkdown.htm |
 | Python 3.8+ | 仅检测，**可代下载** | https://www.python.org/downloads/ |
 | **《绝地潜兵 2》本体**(提供 `bin\bink2w64.dll`,并用于重建原版告示视频) | **自动定位** | 你已经在玩这个游戏 :) |
 | Wwise（默认流程必需；自备 `.wem` 可跳过） | 仅检测 | https://www.audiokinetic.com/download/ |
@@ -22,7 +24,7 @@
 内置（无需安装）：binktest 工具、封装脚本、基底容器、Wwise Audio Conversion 项目（`wwise-project\`）；原版告示视频**不随包分发**，首次运行时从你的游戏重建（见上）。
 
 > **游戏依赖**　打包前，工具用游戏自带的 bin\bink2w64.dll 检查视频是否能逐帧解码。默认从 Steam 注册表和库路径查找游戏，也可用 -GameDir 指定。DLL 仅在本次运行的临时目录中使用，不随包分发。
-> 只有已备好告示视频且传入 -Wem 时，缺少 DLL 仍可打包。日志将标注 [SKIP]，请在安装前补齐游戏路径重新验证。
+> 仅旧格式在已备好告示视频且传入 `-Wem` 时允许缺少 DLL，日志会标注 `[SKIP]`。请在安装前补齐游戏路径重新验证。`EXTENDED` 即使使用 `-Wem` 也必须提供本机游戏 DLL。
 >
 > **为什么首次运行会「重建告示视频」**：原版开场告示视频属于游戏数据，**本项目不分发**。首次运行时脚本会读取你游戏 `data\bundles.*.nxa` 里的包索引与数据块把它还原出来 —— 用**内置的纯 Python LZ4 解码器**，因此**不需要任何额外依赖、也不需要联网**。结果与游戏原版**逐字节相同**（SHA256 已实测一致）。默认复用已有告示。显式传入 `-GameDir` 时，脚本从指定安装的包文件临时提取告示，不覆盖原件。如果没有包文件，会提示并沿用已有告示。
 
@@ -42,17 +44,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\deps.ps1 -Download -
 
 ### 构建前检查
 
-- 首次需要编码时，RAD 会先用三帧合成画面测试当前编码器和游戏解码器。预检通过记录可复用。选择强制重编会重新预检，`-NoCache` 会跳过记录的读写。使用外置 WEM 且缺少游戏 DLL 时，`HEADER_ONLY` 只表示文件头符合要求。
+- 首次需要编码时，RAD 会先用三帧合成画面测试当前编码器和游戏解码器。预检通过记录可复用。选择强制重编会重新预检，`-NoCache` 会跳过记录的读写。旧格式使用外置 WEM 且缺少游戏 DLL 时，`HEADER_ONLY` 只表示文件头符合要求。
 - 工具会检查工作盘、输出盘和中文路径编码所用的临时盘。压缩大小是估值，余量偏低会提示。低于已知所需空间和 16 MiB 预留时会停止。网络或重定向路径可能需要手动检查。
 
-### RAD Video Tools（必需，免费）
+### RAD Video Tools（必需）
 
-1. 下载安装包：https://www.radgametools.com/bnkdown.htm 。
-2. 安装位置二选一，脚本都能自动找到：
-   - **默认路径安装**（推荐）：直接点下一步装完即可。脚本会扫描 `C:\Program Files\RADVideo\`（无空格）和 `C:\Program Files\RAD Video Tools\`（老安装器带空格）等常见位置；
-   - **装进本项目**：把 `radvideo64.exe`（连同同目录的 dll）放到项目根目录或 `RADVideo\` 子目录，脚本优先扫描这两个位置。
-3. 注意：RAD Video Tools 是商业软件，仅限本机使用，**不要**随本项目分发或上传 GitHub。
-4. ⚠️ **别用 2026.11 版**（官方当前最新下载就是它）。实测它会给编出来的视频加一个额外 flags 位，本工具会拒绝输出（见下方「flags 校验失败」）。请用 **2026.06 或更早**（已实测正常：2025.05、2026.06）。装完在 `radvideo64.exe` 右键→属性→详细信息 里能看版本号。
+> **先检查依赖。** 只有 `radvideo64.exe` 的完整版本和 SHA-256 与实测的 2026.11 或 2026.12 构建完全匹配，依赖面板才会显示「扩展格式」（`EXTENDED`）。官网安装包可能变更。请保留现有可用版本，或使用自己的可信备份，避免非官方镜像。
+
+1. [RAD 官方下载页](https://www.radgametools.com/bnkdown.htm) 未提供版本选择。若需 2025.05 或 2026.06，可向 [RAD 技术支持](https://www.radgametools.com/tech.htm) 询问官方获取方式。尚未找到这两版的官方公开下载链接。
+2. 安装后运行「依赖检查」，核对实际选中的 `radvideo64.exe`。脚本依次搜索 `PATH`、项目根目录、项目内的 `RADVideo\` 和 `tools\`，再查 Program Files 下的 `RAD Video Tools\` 和 `RADVideo\`。有多个版本时，`PATH` 中的文件优先。
+3. 请遵守 RAD 许可，勿随项目分发或上传到 GitHub。
 
 ### Wwise（仅换音频时需要，免费，需注册账号）
 
@@ -140,7 +141,7 @@ HD2MM 使用自定义存储目录时，可用 `-ManagerData` 指向包含 `enabl
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\test-built-mod.ps1 -Patch "output\Example\9ba626afa44a3aa3.patch_0" -BinkDll "D:\Steam\steamapps\common\Helldivers 2\bin\bink2w64.dll"
 ```
 
-脚本检查成品的偏移、长度、音视频头和开场 flags。提供游戏自带的 `-BinkDll` 时，会从成品中提取开场并逐帧解码。省略它只做结构检查。回检不会安装补丁。确认实际播放时，请让开场自然结束，检查画面、声音和进入标题界面的过程。
+脚本检查成品的偏移、长度、音视频头和开场 flags。提供游戏自带的 `-BinkDll` 时，会从成品中提取开场并逐帧解码。扩展格式必须传入 `-BinkDll`。只有旧格式允许省略此参数，仅做结构检查。回检不会安装补丁。确认实际播放时，请让开场自然结束，检查画面、声音和进入标题界面的过程。
 
 ### 可选的征兵字幕补丁（实验性）
 
@@ -184,7 +185,7 @@ The game stores separate US and UK English tables. Steam lists English once. The
 
 ## 注意
 
-- 视频用 `bink2c /V6344` 编码（flags=0x40012），非 ASCII 路径已处理。
+- 视频用 `bink2c /V6344` 编码，按编码器构建检查文件头，非 ASCII 路径已处理。
 - 画面低于 720p 时等比缩放并补边到 1280×720，超过 2560×1440 时等比缩放并补边到 2560×1440。帧率超过 60 fps 时才限帧，保留常见小数帧率。需要重压时优先尝试 NVENC，失败则改用 libx264。
   - 参考：游戏原版开场动画是 `1280x720@30`，原版告示是 `3840x2160@30`。告示会沿用游戏原文件，不经过源视频转码流程。
   - 为什么要压：`bink2c` 编码耗时随「像素数 × 帧数」增长，且它**只能跑 CPU**（RAD 官方说明其压缩器为多线程 CPU 实现，无 GPU 通路）。4K/120fps 源会让编码时间放大到 30 分钟以上。
@@ -194,29 +195,26 @@ The game stores separate US and UK English tables. Steam lists English once. The
 
 ## flags 校验失败（`flags=0x...`）怎么办
 
-编码完成后工具会读 `.bk2` 头的 flags，必须正好等于 `0x40012`，否则**不输出成品**（半成品移入 `output\failed\`）。
+工具会检查 `.bk2` 的 `KB2n` 标记和完整 flags。`EXTENDED` 必须输出 `0x08040012`，其余构建（含未知构建）只接受 `0x40012`。不匹配时**不输出成品**（半成品移入 `output\failed\`）。
 
-flags 不是随便一个数，它跟编码参数绑定（本机实测 `/V` → flags 的数值；括号里是推断含义，RAD 不公开位图）：
+同一参数在不同构建上可能产生不同的 flags。下表列出实测组合，RAD 未公开各位的定义。
 
 | flags（实测） | 对应 `/V` | 后果 |
 |---|---|---|
-| `0x40012` | `/V6344` | ✅ 游戏可用（唯一被接受的组合） |
+| `0x40012` | `/V6344` | ✅ 旧格式（包括未知构建的预检要求） |
 | `0x40010` | 不带 `/V`、`/V200`、`/V2248` | ❌ 游戏内崩溃（如手动用 RAD 图形界面编的、或 `/V6344` 没生效） |
 | `0x40011` / `0x40013` | `/V4296` / `/V8392`（其它 slice 档） | ❌ 拒绝输出 |
 | `0x40014` / `0x40016` | `/V270`（RAD 称 HDR）系列 | ❌ 拒绝输出 |
 | `0x00000010` 等无 `0x40000` 位 | `/V201`（BA1.1，且容器变成 `KB2j`） | ❌ 拒绝输出 |
-| **`0x08040012`**（= 反馈里的 `0x8040012`） | **RAD Video Tools 2026.11 编出来的**（换任何 `/V` 都躲不掉） | ❌ 拒绝输出，**装回旧版编码器即可** |
+| **`0x08040012`**（也写作 `0x8040012`） | 2026.11、2026.12 在 `/V6344` 下的实测输出 | 仅限 `EXTENDED`，保留扩展头并用游戏 DLL 全帧解码 |
 
 正式编码后发现 flags 异常时，工具会在 `log\` 下写一份 **`flags-mismatch-<时间>.txt`**，里面含：实际 encoder 路径 + 文件版本 + 完整 SHA256、容器魔数、源分辨率/fps、`decoded` 与 `expected` 位解析对照。
 
 处理顺序：
 
-1. **先看编码器版本**（最常见原因）：`radvideo64.exe` 右键→属性→详细信息。
-   - **2026.11** = 官方当前最新版，实测会给视频加 bit 27 → 装回 **2026.06 或更早**（2025.05 / 2026.06 实测都正常）。这是目前**唯一已知有效的解法**。
-   - 从 v1.3.2 起，编码器 ≥ 2026.11 时依赖扫描阶段就会打 `[WARN]`，不用等编码完才发现。
-2. **别改头**。`0x40010 → 0x40012` 改头是无效的（数据位流与 flags 强绑定，游戏内照样崩）；`0x8000000` 能否安全剥离同样**未经实测**。只有重新编码才算数。
-3. 确认**没有手动**用 RAD 图形界面编过视频再塞进 `output\` —— 那个流程不传 `/V6344`，必崩。
-4. 如果预检已经拦截了编码，可能还没有正式编码的 flags 报告。请先查看预检结果。
+1. **先看预检结果和编码器路径**。预检失败时可能还没有正式编码报告。依赖检测按 `radvideo64.exe` 的完整版本和 SHA-256 提示历史结果。同版本不同哈希仍属未知，以实际输出校验为准。
+2. **若显示 `EXTENDED`，请核对游戏路径**，必要时用 `-GameDir` 指定。若需切回合法取得的 2025.05 或 2026.06，请确认编码器路径，勾选「本次强制重编」或传入 `-ForceRebuild` 重新预检。
+3. 请用工具重新编码。不要手改文件头或把手动编码的文件放进 `output\`。改写 flags 无法修复位流，清除 bit 27 的安全性也未经验证。
 
 ## 故障反馈（报错怎么办）
 
@@ -226,7 +224,7 @@ flags 不是随便一个数，它跟编码参数绑定（本机实测 `/V` → f
 
 ## AI 协作声明
 
-本版由 XccQ114 维护。OpenAI Codex（GPT-6.3 Astra、GPT-6.2 Sol）协助开发、测试与代码审查。DeepSeek Harness（DeepSeek-V4.1-Flash，推理强度 Max）协助批量核对和回归分析。
+本项目由 XccQ114 维护。OpenAI Codex（包括 GPT-6.3 Astra）协助开发、测试和独立审查。GPT-6.2 Sol 参与了早期版本的开发。DeepSeek Harness（DeepSeek-V4.1-Flash，推理强度 Max）曾协助早期版本的批量核对和回归分析。
 
 ## 许可证
 
@@ -245,15 +243,17 @@ flags 不是随便一个数，它跟编码参数绑定（本机实测 `/V` → f
 
 # hd2-intro-modder
 
-> **Tool version v1.4.1** | see [CHANGELOG.md](CHANGELOG.md) for what changed
+> **Tool version v1.4.2** | see [CHANGELOG.md](CHANGELOG.md) for what changed
 
 Turn a MP4 into a Helldivers 2 intro-replacement mod (one command).
 
 ## Requirements
 
+> **Keep your working encoder before downloading RAD.** The workflow for 2025.05 and 2026.06 is unchanged. v1.4.2 supports the tested **2026.11 and 2026.12** builds. Both played their intros through to the title screen in Helldivers 2 (Steam build 27243501). Check for the extended format in the dependency panel and make sure the tool can find your game directory.
+
 | Need | Auto? | Get it |
 |---|---|---|
-| RAD Video Tools (radvideo64.exe) | detect only | https://www.radgametools.com/bnkdown.htm |
+| RAD Video Tools (radvideo64.exe) | detect only, **`EXTENDED` requires the game DLL** | https://www.radgametools.com/bnkdown.htm |
 | Python 3.8+ | detect only, **can be fetched for you** | https://www.python.org/downloads/ |
 | **Helldivers 2 itself** (supplies `bin\bink2w64.dll`, and the source data for the notice video) | **auto-located** | you already own the game :) |
 | Wwise (required by the default flow; skip it with a ready-made `.wem`) | detect only | https://www.audiokinetic.com/download/ |
@@ -267,7 +267,7 @@ Turn a MP4 into a Helldivers 2 intro-replacement mod (one command).
 Built-in (no install): binktest tools, packager scripts, the base container template, and a Wwise Audio Conversion project (`wwise-project\`).
 
 > **Game installation** — The full video check uses the game’s bin\bink2w64.dll in a temporary directory before packaging. The DLL is never bundled. The script searches Steam libraries or accepts -GameDir.
-> With the notice video already available and -Wem supplied, a missing decoder allows packaging with a visible [SKIP] warning. Set the game path and verify before installing.
+> Only the legacy format allows packaging without the DLL when the notice video is available and you supply `-Wem`. If you see `[SKIP]`, set the game path and verify before installing. `EXTENDED` requires the local game DLL even with `-Wem`.
 >
 > **Why the first run rebuilds the notice video**: the vanilla intro notice is game data, so **this project does not ship it**. On the first run the script reads the package index and data blocks inside your game's `data\bundles.*.nxa` and reconstructs it - using a **built-in pure-Python LZ4 decoder**, so it needs **no extra packages and no network**. The result is **byte-for-byte identical** to what the game ships (SHA256 verified). By default the build reuses an existing notice. An explicit `-GameDir` extracts a temporary notice from that installation without replacing the original. If bundles are unavailable, the build warns before reusing the existing notice.
 
@@ -287,17 +287,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\deps.ps1 -Download -
 
 ### Before encoding
 
-- RAD tests three synthetic frames with the selected encoder and game decoder before the first encode. A successful probe can be reused. Force rebuild repeats it. `-NoCache` skips reading and saving the record. With an external WEM and no game DLL, `HEADER_ONLY` indicates that only the header passed.
+- RAD tests three synthetic frames with the selected encoder and game decoder before the first encode. A successful probe can be reused. Force rebuild repeats it. `-NoCache` skips reading and saving the record. For the legacy format with an external WEM and no game DLL, `HEADER_ONLY` indicates that only the header passed.
 - Space checks cover the work and destination drives and temporary copies for non-ASCII paths. Low space for estimated compressed data triggers a warning. Falling below the known minimum plus 16 MiB stops the operation. Check network and redirected paths manually if free space is unavailable.
 
-### RAD Video Tools (required, free)
+### RAD Video Tools (required)
 
-1. Download the installer: https://www.radgametools.com/bnkdown.htm
-2. Either location works - the script finds both:
-   - **Default install** (recommended): just click through the installer. The script scans `C:\Program Files\RADVideo\` (no space) and `C:\Program Files\RAD Video Tools\` (old installer, with space) among others.
-   - **Inside this project**: copy `radvideo64.exe` (with its DLLs) to the project root or into the `RADVideo\` subfolder - the script checks these locations first.
-3. Note: RAD Video Tools is commercial software - keep it local, **do not** redistribute it with this project or upload it to GitHub.
-4. ⚠️ **Do not use the 2026.11 build** - that is currently RAD's newest download, and measurement shows it adds an extra flags bit to the encoded video, which this tool refuses (see "Flags check failed" below). Use **2026.06 or older** (verified good: 2025.05, 2026.06). The version is shown in `radvideo64.exe` → right-click → Properties → Details.
+> **Check dependencies first.** The tool shows the extended format (扩展格式, `EXTENDED`) only if the full version and SHA-256 of `radvideo64.exe` match the tested 2026.11 or 2026.12 build. The official installer can change. Keep a working installation or use your own trusted backup. Avoid unofficial mirrors.
+
+1. The [official RAD download page](https://www.radgametools.com/bnkdown.htm) has no version selector. We found no public official download links for 2025.05 or 2026.06. Ask [RAD support](https://www.radgametools.com/tech.htm) about availability.
+2. After installation, run the dependency check and verify the selected `radvideo64.exe`. The search starts with `PATH`, then checks the project root, its `RADVideo\` and `tools\` folders, and finally `RAD Video Tools\` and `RADVideo\` under Program Files. A copy on `PATH` takes priority.
+3. Follow the RAD license. Do not redistribute the tools with this project or upload them to GitHub.
 
 ### Wwise (only needed to convert audio, free, requires account)
 
@@ -385,7 +384,7 @@ Adjust the sample paths below. Pass the patch itself to `-Patch`. The script rea
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\test-built-mod.ps1 -Patch "output\Example\9ba626afa44a3aa3.patch_0" -BinkDll "D:\Steam\steamapps\common\Helldivers 2\bin\bink2w64.dll"
 ```
 
-The script checks media offsets, sizes, headers and intro flags. With the game's `-BinkDll` it extracts the packaged intro and decodes every frame. Omit the DLL for structural checks only. Neither mode installs the mod. For a playback test, let the intro finish and check the picture, sound and transition to the title screen.
+The script checks media offsets, sizes, headers and intro flags. With the game's `-BinkDll` it extracts the packaged intro and decodes every frame. The extended format requires `-BinkDll`. Only the legacy format allows structural checks alone when you omit it. Neither mode installs the mod. For a playback test, let the intro finish and check the picture, sound and transition to the title screen.
 
 ### Optional recruitment subtitle patch (experimental)
 
@@ -403,7 +402,7 @@ python -B tools\intro-subtitles.py --game-dir "D:\Steam\steamapps\common\Helldiv
 
 ## Notes
 
-- Video is encoded with `bink2c /V6344` (flags=0x40012). Non-ASCII paths are handled.
+- Video is encoded with `bink2c /V6344` and checked against the expected header for the encoder build. Non-ASCII paths are handled.
 - For sources below 720p, FFmpeg fits and pads the image to 1280×720. Above 2560×1440 it fits and pads to 2560×1440. Only rates above 60 fps are capped. Lower fractional rates are preserved. The script tries NVENC when transcoding and retries with libx264 on failure.
   - For reference: the vanilla intro is `1280x720@30` and the vanilla notice is `3840x2160@30`. The notice is copied directly and is exempt from the transcode limits.
   - Why the cap: `bink2c` encode time scales with pixels x frames, and it is **CPU-only** (RAD documents the compressor as massively multi-threaded with no GPU path). A 4K/120fps source pushes encoding past 30 minutes.
@@ -413,29 +412,26 @@ python -B tools\intro-subtitles.py --game-dir "D:\Steam\steamapps\common\Helldiv
 
 ## Flags check failed (`flags=0x...`)
 
-After encoding, the tool reads the `.bk2` header flags; they must be exactly `0x40012`, otherwise **no mod is produced** (the half-built output is quarantined into `output\failed\`).
+The tool checks the `KB2n` signature and the entire flags value in the `.bk2` header. `EXTENDED` requires `0x08040012`. All other builds, including unknown ones, require `0x40012`. A mismatch blocks packaging and moves unfinished output to `output\failed\`.
 
-The flags word is tied to the encoder settings (measured `/V` → flags numbers; the meanings in brackets are inferred - RAD publishes no bit map):
+The same setting can produce different flags across builds. The table lists measured combinations. RAD has not published a bit map.
 
 | flags (measured) | comes from | result |
 |---|---|---|
-| `0x40012` | `/V6344` | ✅ game-compatible (the only accepted combination) |
+| `0x40012` | `/V6344` | ✅ legacy format (also required for unknown builds) |
 | `0x40010` | no `/V`, `/V200`, `/V2248` | ❌ crashes in game (e.g. encoded by hand in the RAD GUI, or `/V6344` did not apply) |
 | `0x40011` / `0x40013` | `/V4296` / `/V8392` (other slice settings) | ❌ refused |
 | `0x40014` / `0x40016` | `/V270` (RAD calls it HDR) family | ❌ refused |
 | `0x00000010` and friends without `0x40000` | `/V201` (BA1.1, container becomes `KB2j`) | ❌ refused |
-| **`0x08040012`** (the `0x8040012` from the bug report) | **written by RAD Video Tools 2026.11** (no `/V` choice avoids it) | ❌ refused - **install an older encoder and it works** |
+| **`0x08040012`** (also written as `0x8040012`) | Measured with `/V6344` on 2026.11 and 2026.12 | `EXTENDED` only, with the original extended header and full decoding by the game DLL |
 
 A flags mismatch after a full encode produces **`log\flags-mismatch-<timestamp>.txt`** containing: the encoder path + file version + full SHA256, the container magic, source resolution/fps, and a `decoded` vs `expected` flag breakdown.
 
 What to do:
 
-1. **Check the encoder version first** (the most common cause): `radvideo64.exe` → right-click → Properties → Details.
-   - **2026.11** is currently RAD's newest download and measurably adds bit 27 → install **2026.06 or older** (2025.05 and 2026.06 both verified good). That is the only known working fix.
-   - From v1.3.2 the tool prints a `[WARN]` during the dependency scan when the encoder is 2026.11 or newer, so you see it before spending time encoding.
-2. **Do not patch the header.** Turning `0x40010` into `0x40012` does not work - the bitstream is tied to the flag and the game still crashes; whether `0x8000000` can be stripped is **untested**. Only a re-encode counts.
-3. Make sure you did **not** encode the video by hand in the RAD GUI and drop it into `output\` — that path never passes `/V6344` and will crash.
-4. If the probe stopped the build early, there may be no full encode flags report. Check the preflight result first.
+1. **Check the preflight result and encoder path first.** An early failure may leave no full encode report. The dependency check looks up past results by the full version and SHA-256 of `radvideo64.exe`. A different hash is unknown even with the same version. Validation of the actual output takes precedence.
+2. **If you see `EXTENDED`, check the game path.** Set it with `-GameDir` if needed. To switch back to a legitimate copy of 2025.05 or 2026.06, confirm the encoder path and use `-ForceRebuild` to repeat preflight.
+3. Re-encode with the tool. Avoid editing the header or dropping a manually encoded file in `output\`. Changing flags cannot repair the bitstream, and clearing bit 27 has not been tested for safety.
 
 ## Troubleshooting / reporting bugs
 
@@ -445,7 +441,7 @@ Review the report before sharing it and include steps to reproduce the problem. 
 
 ## AI assistance
 
-Maintained by XccQ114. OpenAI Codex (GPT-6.3 Astra and GPT-6.2 Sol) assisted with development, testing and code review. DeepSeek Harness (DeepSeek-V4.1-Flash with Max reasoning effort) assisted with batch checks and regression analysis.
+Maintained by XccQ114. OpenAI Codex, including GPT-6.3 Astra, assisted with development, testing and independent review. GPT-6.2 Sol contributed to earlier versions. DeepSeek Harness (DeepSeek-V4.1-Flash with Max reasoning effort) assisted with batch checks and regression analysis for earlier versions.
 
 ## License
 

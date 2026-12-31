@@ -65,11 +65,30 @@ if (!$Preflight -or $EncoderPath -cne "$PSScriptRoot\rad.exe" -or
     (Get-FileHash -LiteralPath $EncoderPath).Hash -ne $ExpectedSHA256 -or
     [IO.File]::ReadAllText($Video) -ne 'video') { exit 5 }
 $mode = [IO.File]::ReadAllText("$PSScriptRoot\mode")
-$header = New-Object byte[] 80
+$header = New-Object byte[] 108
 [Text.Encoding]::ASCII.GetBytes('KB2n').CopyTo($header,0)
 [BitConverter]::GetBytes(0x40012).CopyTo($header,36)
 $header[8] = 3
+if ($mode -like 'extended*') {
+    # Synthetic 80-byte header, four index entries and three four-byte frames.
+    $header[39] = 8
+    $header[4] = 100
+    $header[12] = 4
+    $header[16] = 3
+    [BitConverter]::GetBytes(1280).CopyTo($header,20)
+    [BitConverter]::GetBytes(720).CopyTo($header,24)
+    $header[28] = 30
+    $header[32] = 1
+    $header[80] = 97
+    $header[84] = 100
+    $header[88] = 104
+    $header[92] = 108
+}
 switch ($mode) {
+    'extended-index' { $header[80] = 93 }
+    'extended-other' { $header[36] = 16 }
+    'extended-partial' { $header[60] = 1 }
+    'extended-exit' { $header[60] = 2 }
     'short' { $header = New-Object byte[] 40 }
     'magic' { $header[3] = 78 }
     'flags' { $header[39] = 8 }
@@ -84,6 +103,9 @@ switch ($mode) {
     Assert-Run 'RUN,PASS'
     Assert-Run 'HIT'
     $valid = [IO.File]::ReadAllText($marker)
+    if ($valid -cnotmatch '\AHD2_RAD_PREFLIGHT_V1\|[0-9a-f]{64}\|KB2n\|0x40012\|DECODED\|3\z') {
+        throw "Wrong standard marker: $valid"
+    }
     Assert-Run 'RUN,PASS' @{NoCache=$true}
     [IO.File]::WriteAllText($marker, 'damaged')
     Assert-Run 'RUN,PASS' @{NoCache=$true}
@@ -133,6 +155,44 @@ switch ($mode) {
     $params.CacheDir=$null
     Assert-Run 'RUN,PASS'
     if ([IO.File]::Exists($marker)) { throw 'Unexpected cache write' }
+
+    # Substitute a local executable fingerprint in the manifest only. Keep the
+    # real identity matching, on-disk hash check, header parser and process checks.
+    $params.CacheDir="$root\cache"
+    $params.Encoder.Version='2026.12'
+    [IO.File]::WriteAllText("$root\mode",'extended')
+    Assert-Run 'RUN,FAIL' @{} '08040012' # Unknown executable of a known version.
+    $testHash = $params.Encoder.SHA256
+    function Get-RadBuildHistory {
+        [pscustomobject]@{Version='2026.12'; SHA256=$testHash; Flags='0x08040012'}
+    }
+    Assert-Run 'RUN,PASS'
+    Assert-Run 'HIT'
+    $extendedMarker = [IO.File]::ReadAllText($marker)
+    if ($extendedMarker -cnotmatch '\AHD2_RAD_PREFLIGHT_V1\|[0-9a-f]{64}\|KB2n\|0x08040012\|DECODED\|3\z') {
+        throw "Wrong extended marker: $extendedMarker"
+    }
+    [IO.File]::WriteAllText($marker,$extendedMarker.Replace('0x08040012','0x40012'))
+    Assert-Miss
+    [IO.File]::WriteAllText($marker,$extendedMarker)
+    $params.Encoder.Version='2026.11'
+    Assert-Miss
+    Assert-Run 'RUN,FAIL' @{} '08040012'
+    $params.Encoder.Version='2026.12'
+    $params.Decoder=$null
+    Assert-Miss
+    Assert-Run 'FAIL' @{AllowMissingDecoder=$true} 'Missing game decoder'
+    $params.Decoder="$root\decoder.dll"
+    Assert-Run 'HIT'
+    foreach ($case in @(
+        @('ok','flags=0x00040012'), @('extended-other','flags=0x08040010'),
+        @('extended-index','Invalid extended'), @('extended-partial','decode failed'),
+        @('extended-exit','decode failed')
+    )) {
+        [IO.File]::WriteAllText("$root\mode",$case[0])
+        Assert-Run 'RUN,FAIL' @{ForceRebuild=$true} $case[1]
+        if ([IO.File]::Exists($marker)) { throw "Cached failed $($case[0])" }
+    }
     Write-Host 'PASS RAD preflight regression'
 } finally {
     if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($root)) -ne $base) { throw 'Unsafe cleanup path' }

@@ -4,10 +4,12 @@
 # Usage (run from anywhere inside the package):
 #   python src\make-final-patch2.py --wem <audio.wem> --v2 <video2.bk2>
 #        [--v1 <video1.stream>] [--base <base container>] [--out <out dir>] [--num <N>]
+#        [--rad-encoder <radvideo64.exe> --bink-dll <bink2w64.dll>]
 #
 # Options:
 #   --wem   required: Wwise-converted wem audio (replaces WAV region). Stops if missing.
-#   --v2    required: new intro video (.bk2, bink2c /V6344, flags=0x40012)
+#   --v2    required: new intro video (.bk2, bink2c /V6344, default flags=0x40012)
+#   --rad-encoder and --bink-dll together require a verified 0x08040012 video.
 #   --v1    optional: video1 (vanilla notice). Default: assets\83cc35d311ee2648.stream
 #   --base  optional: base container. Default: assets\9ba626afa44a3aa3.patch_0 (7-entry)
 #   --out   optional: output dir (default: current dir)
@@ -16,9 +18,14 @@
 # How: use the base container, update the key fields, reassemble the stream as
 #      "wem + pad16 + video1 + pad16 + video2".
 import argparse
+import hashlib
+import json
 import os
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # ---- locate package root (this file lives in <package>\src\) ----
@@ -33,6 +40,9 @@ COPY_BLOCK_SIZE = 1024 * 1024
 U32 = struct.Struct('<I')
 BK2_HEADER_SIZE = 0x50
 HD2_BK2_FLAGS = 0x40012
+EXTENDED_FLAGS = 0x08040012
+RAD_BUILDS = Path(KIT_ROOT) / 'tools' / 'rad-builds.json'
+BINKTEST = Path(KIT_ROOT) / 'tools' / 'binktest' / 'binktest.exe'
 
 
 def pad16(n):
@@ -47,7 +57,7 @@ def media_length(source, magic, error):
     return length
 
 
-def verify_video2_header(source, label):
+def verify_video2_header(source, label, expected_flags=HD2_BK2_FLAGS):
     header = source.read(BK2_HEADER_SIZE)
     if len(header) < BK2_HEADER_SIZE:
         raise ValueError(f'{label} header is too short')
@@ -57,8 +67,9 @@ def verify_video2_header(source, label):
     if frames == 0:
         raise ValueError(f'{label} has zero frames')
     flags, = U32.unpack_from(header, 0x24)
-    if flags != HD2_BK2_FLAGS:
-        raise ValueError(f'{label} has flags 0x{flags:08X}, expected 0x{HD2_BK2_FLAGS:X}')
+    if flags != expected_flags:
+        raise ValueError(f'{label} has flags 0x{flags:08X}, expected 0x{expected_flags:X}')
+    return header
 
 
 def video2_length(source):
@@ -66,6 +77,88 @@ def video2_length(source):
     verify_video2_header(source, 'video2')
     source.seek(0)
     return length
+
+
+def sha256(source):
+    digest = hashlib.sha256()
+    for block in iter(lambda: source.read(COPY_BLOCK_SIZE), b''):
+        digest.update(block)
+    return digest.hexdigest()
+
+
+def verify_extended_encoder(encoder):
+    builds = json.loads(RAD_BUILDS.read_text(encoding='utf-8-sig'))
+    if not isinstance(builds, list) or not all(isinstance(row, dict) for row in builds):
+        raise ValueError('invalid RAD build list')
+    with open(encoder, 'rb') as source:
+        digest = sha256(source)
+    matches = [row for row in builds if row.get('sha256') == digest]
+    if (len(matches) != 1 or matches[0].get('version') not in ('2026.11', '2026.12')
+            or matches[0].get('flags') != f'0x{EXTENDED_FLAGS:08X}'):
+        raise ValueError('extended video2 requires a tested RAD 2026.11 or 2026.12 encoder (SHA-256)')
+
+
+def verify_extended_index(source, header, length):
+    size, frames, largest, capacity, width, height, rate, divisor, _, tracks = struct.unpack_from('<10I', header, 4)
+    if size + 8 != length or frames != capacity or frames > 1000000 or tracks > 1:
+        raise ValueError('invalid extended video2 size, frame count or audio tracks')
+    if not (0 < width <= 32767 and 0 < height <= 32767 and rate and divisor):
+        raise ValueError('invalid extended video2 dimensions or frame rate')
+
+    # The 32-byte extension precedes the optional audio descriptors.
+    # RAD writes 12 bytes per track. These are separate from the WEM.
+    index_start = BK2_HEADER_SIZE + tracks * 12
+    source.seek(index_start)
+    first = index_start + (frames + 1) * U32.size
+    if not 0 < largest <= length - first:
+        raise ValueError('invalid extended video2 index size or largest frame')
+    previous = 0
+    for index in range(frames + 1):
+        entry = source.read(U32.size)
+        if len(entry) != U32.size:
+            raise ValueError('truncated extended video2 index')
+        offset = U32.unpack(entry)[0] & ~3
+        if ((index == 0 and offset != first) or offset > length
+                or (index and not 0 < offset - previous <= largest)):
+            raise ValueError(f'invalid extended video2 index entry {index}')
+        previous = offset
+    if previous != length:
+        raise ValueError('extended video2 index does not end at the file boundary')
+    return frames
+
+
+def decode_extended_video(video, dll, frames):
+    if not Path(dll).is_file() or not Path(dll).stat().st_size:
+        raise ValueError('extended video2 requires the game bink2w64.dll')
+    # Keep the supplied DLL next to a private copy of the verifier, as in build-mod.ps1.
+    with tempfile.TemporaryDirectory(prefix='hd2_decode_') as work:
+        verifier = shutil.copyfile(BINKTEST, Path(work) / 'binktest.exe')
+        shutil.copyfile(dll, Path(work) / 'bink2w64.dll')
+        try:
+            result = subprocess.run([str(verifier), os.path.abspath(video)], cwd=work,
+                                    capture_output=True, timeout=3600,
+                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError('extended video2 full-frame decode timed out') from exc
+    expected = f'HD2_DECODE_OK frames={frames} total={frames}'.encode('ascii')
+    lines = result.stdout.splitlines()
+    if (result.returncode or result.stderr or lines[-1:] != [expected]
+            or [line for line in lines if line.startswith(b'HD2_DECODE_')] != [expected]):
+        raise ValueError(f'extended video2 full-frame decode failed or incomplete (exit {result.returncode})')
+    print(f'extended video2: {frames}/{frames} frames decoded')
+
+
+def verify_extended_video(source, encoder, dll):
+    length = os.fstat(source.fileno()).st_size
+    header = verify_video2_header(source, 'video2', EXTENDED_FLAGS)
+    frames = verify_extended_index(source, header, length)
+    verify_extended_encoder(encoder)
+    # Bind the staged bytes to the input as it was before native decoding.
+    source.seek(0)
+    digest = sha256(source)
+    decode_extended_video(source.name, dll, frames)
+    source.seek(0)
+    return length, digest
 
 
 def write_checked(destination, data):
@@ -108,7 +201,7 @@ def verify_patch(path, length, fields):
                 raise ValueError(f'written patch has the wrong {label} at 0x{offset:04X}')
 
 
-def verify_stream(path, length, v1_off, v2_off):
+def verify_stream(path, length, v1_off, v2_off, extended_digest=None):
     with open(path, 'rb') as stream:
         if stream.seek(0, os.SEEK_END) != length:
             raise ValueError('written stream has the wrong length')
@@ -117,14 +210,23 @@ def verify_stream(path, length, v1_off, v2_off):
             if stream.read(len(magic)) != magic:
                 raise ValueError(f'written stream has the wrong magic at 0x{offset:X}')
         stream.seek(v2_off)
-        verify_video2_header(stream, 'written stream video2')
+        flags = EXTENDED_FLAGS if extended_digest is not None else HD2_BK2_FLAGS
+        verify_video2_header(stream, 'written stream video2', flags)
+        if extended_digest is not None:
+            stream.seek(v2_off)
+            if sha256(stream) != extended_digest:
+                raise ValueError('written stream video2 SHA-256 mismatch')
 
 
 def stage_package(args, patch_path, stream_path):
     with open(args.wem, 'rb') as wem, open(args.v1, 'rb') as v1, open(args.v2, 'rb') as v2:
         wav_len = media_length(wem, b'RIFF', 'wem must be RIFF (Wwise vorbis)')
         v1_len = media_length(v1, b'KB2n', 'video1 must be BINK2 (KB2n)')
-        v2_len = video2_length(v2)
+        extended_digest = None
+        if args.rad_encoder is None:
+            v2_len = video2_length(v2)
+        else:
+            v2_len, extended_digest = verify_extended_video(v2, args.rad_encoder, args.bink_dll)
 
         v1_off = pad16(wav_len)
         v2_off = pad16(v1_off + v1_len)
@@ -153,7 +255,7 @@ def stage_package(args, patch_path, stream_path):
             copy_media(v2, destination, v2_len)
 
     verify_patch(patch_path, len(patch), fields)
-    verify_stream(stream_path, stream_len, v1_off, v2_off)
+    verify_stream(stream_path, stream_len, v1_off, v2_off, extended_digest)
     return len(patch), stream_len
 
 
@@ -192,6 +294,8 @@ def replace_outputs(staged_patch, staged_stream, out_patch, out_stream, previous
 
 
 def package(args):
+    if (args.rad_encoder is None) != (args.bink_dll is None):
+        raise ValueError('extended video2 requires both --rad-encoder and --bink-dll')
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     patch_name = f'9ba626afa44a3aa3.patch_{args.num}'
@@ -209,7 +313,10 @@ def package(args):
     staged_stream = stage / out_stream.name
     previous_patch = stage / 'previous.patch'
     try:
-        check_output_paths((out_patch, out_stream), (args.base, args.wem, args.v1, args.v2))
+        inputs = (args.base, args.wem, args.v1, args.v2)
+        if args.rad_encoder is not None:
+            inputs += (args.rad_encoder, args.bink_dll, RAD_BUILDS, BINKTEST)
+        check_output_paths((out_patch, out_stream), inputs)
         patch_len, stream_len = stage_package(args, staged_patch, staged_stream)
         replace_outputs(staged_patch, staged_stream, out_patch, out_stream, previous_patch)
     finally:
@@ -225,9 +332,11 @@ def package(args):
 
 
 def main():
-    ap = argparse.ArgumentParser(description='HD2 intro media pack packager')
+    ap = argparse.ArgumentParser(description='HD2 intro media pack packager', allow_abbrev=False)
     ap.add_argument('--wem',  default=None, help='Wwise wem audio (replaces WAV region); stops if missing')
-    ap.add_argument('--v2',   required=True, help='new intro video .bk2 (bink2c /V6344, flags=0x40012)')
+    ap.add_argument('--v2',   required=True, help='new intro video .bk2 (bink2c /V6344, default flags=0x40012)')
+    ap.add_argument('--rad-encoder', help='tested radvideo64.exe for extended 0x08040012 video only')
+    ap.add_argument('--bink-dll', help='game bink2w64.dll for mandatory full-frame decode with --rad-encoder')
     ap.add_argument('--v1',   default=DEFAULT_V1, help='video1 (vanilla notice)')
     ap.add_argument('--base', default=DEFAULT_BASE, help='base container (7-entry)')
     ap.add_argument('--out',  default='.', help='output dir (default: current dir)')

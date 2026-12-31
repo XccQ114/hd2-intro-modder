@@ -57,7 +57,7 @@ function Get-RadRecord {
         $item = Get-Item -LiteralPath $marker -Force
         if ($item.LinkType -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return 'unknown' }
         if ($item.Length -le 160 -and [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($marker)) -cmatch
-            '\AHD2_RAD_PREFLIGHT_V1\|[0-9a-f]{64}\|KB2n\|0x40012\|DECODED\|3\z') { return 'present' }
+            '\AHD2_RAD_PREFLIGHT_V1\|[0-9a-f]{64}\|KB2n\|(?:0x40012|0x08040012)\|DECODED\|3\z') { return 'present' }
         return 'invalid'
     } catch { return 'unknown' }
 }
@@ -120,6 +120,7 @@ try {
 
     $deps = [ordered]@{ python = $null; ffmpeg = $null; radvideo64 = $null; wwise = $null; binkdll = $null }
     $python = ''
+    $buildStatus = 'unknown'
     $check = $null
     try {
         $check = & (Join-Path $PSScriptRoot 'deps.ps1') -Check 2>&1 3>&1 4>&1 5>&1 6>&1 | ConvertFrom-Json
@@ -127,6 +128,10 @@ try {
             $hits = @($check.deps | Where-Object { $_.id -is [string] -and $_.id.Equals($key) })
             if ($hits.Count -ne 1 -or $hits[0].installed -isnot [bool]) { continue }
             $deps[$key] = $hits[0].installed
+            if ($key -eq 'radvideo64' -and $deps[$key]) {
+                # Do not export executable hashes, paths or arbitrary version strings.
+                $buildStatus = Get-KnownCode $hits[0].radStatus @('VERIFIED','EXTENDED','INCOMPATIBLE','UNTESTED')
+            }
             if ($key -eq 'python' -and $deps[$key] -and $hits[0].path -is [string]) { $python = $hits[0].path }
         }
     } catch { }
@@ -154,7 +159,7 @@ try {
     try { $free = [math]::Floor([IO.DriveInfo]::new([IO.Path]::GetPathRoot($target)).AvailableFreeSpace / 1GB) } catch { }
     $report = [ordered]@{
         schema = 1
-        version = '1.4.1.0'
+        version = '1.4.2.0'
         powershell = '{0}.{1}' -f $PSVersionTable.PSVersion.Major,$PSVersionTable.PSVersion.Minor
         os64 = [Environment]::Is64BitOperatingSystem
         downloadVersions = $pins
@@ -163,6 +168,7 @@ try {
         outputFreeGiB = $free
         lastSpaceCheck = Get-KnownCode $SpaceStatus @('OK','LOW','INSUFFICIENT','UNKNOWN')
         rad = [ordered]@{
+            buildHistory = $buildStatus
             cacheRecord = Get-RadRecord
             lastPreflight = Get-KnownCode $RadStatus @('HIT','PASS','HEADER_ONLY','FAIL')
         }

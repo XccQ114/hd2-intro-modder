@@ -2,6 +2,24 @@
 
 Only user-visible changes are listed.
 
+## v1.4.2
+
+### 中文
+
+- 下载 RAD 前提示保留可用版本。2025.05 和 2026.06 沿用旧格式。新增对实测的 2026.11 和 2026.12 构建的支持。两版均通过全帧解码和封装回读，开场在 Steam Build 27243501 中正常播放至标题页。
+- 只有完整版本和 SHA-256 同时匹配上述两份新构建之一才显示「扩展格式」（`EXTENDED`）。使用 `-Wem` 仍需本机游戏 DLL，成品回检必须传入 `-BinkDll`。未知构建须经预检且只接受旧格式。
+- 修复手动检查依赖失败后可能显示不完整结果或卡在检查中的问题。
+- 修复依赖下载结束时，程序可能尝试更新已关闭的窗口并引发异常的问题。
+- 本版与早期版本的 AI 协作记录见 [NOTICE.md](NOTICE.md)。
+
+### English
+
+- Added a reminder to keep a working RAD installation before downloading. 2025.05 and 2026.06 retain the legacy format. The tested 2026.11 and 2026.12 encoders are now supported. Both passed full decoding and package readback, and both intros played through to the title screen on Steam build 27243501.
+- The dependency check shows `EXTENDED` only when the full version and SHA-256 match one of those two newer builds. This format requires the local game DLL even with `-Wem` and requires `-BinkDll` for package verification. Unknown builds require preflight and must use the legacy format.
+- Fixed manual dependency checks that could show partial results or get stuck after a failure.
+- Fixed an exception that could occur when a dependency download finished after its window had closed.
+- See [NOTICE.md](NOTICE.md) for AI assistance on this and earlier versions.
+
 ## v1.4.1
 
 ### 中文
@@ -111,21 +129,17 @@ Red-team pass over the v1.3.3 release (code, artefacts, issue template):
 ## v1.3.2 — 2026-11-26
 
 **Root cause of `flags=0x8040012` found: it is the encoder build.** Reproduced locally on the same
-clip - RAD Video Tools **2026.11** (currently RAD's newest download) writes `0x08040012` with
+clip - RAD Video Tools **2026.11** writes `0x08040012` with
 `/V6344`, while **2025.05** and **2026.06** both write the accepted `0x00040012`. Switching `/V`
 switches does not help on 2026.11 (`/V200` also gives `0x08040012`; `/V2248` → `0x05040010`,
-`/V8392` → `0x0E040013`, `/V270` → `0x0A040016`), so installing an older build is the fix - which
-matches the reporter's own finding that the November build breaks and the older one works.
+`/V8392` → `0x0E040013`, `/V270` → `0x0A040016`).
 
-- The dependency scan now prints a `[WARN]` when the encoder is **2026.11 or newer**, naming the
-  cause and the fix, so the user does not lose an entire encode before finding out.
+- v1.3.2 introduced a version-based warning during dependency checks. v1.4.2 uses measured file hashes instead.
 - The mismatch report gained an `advice:` line with the same text, lists 2026.11 as "WRITES
   0x08040012 - do not use", and decodes bit 27 as "RAD Video Tools 2026.11 writes it".
-- README (cn/en): the RAD Video Tools install section and the flags section now say **do not use
-  2026.11, use 2026.06 or older**.
+- Both README sections documented the 2026.11 failure and the 2025.05 and 2026.06 results.
 - `docs/HOW-IT-WORKS` (cn/en): the measured three-build table replaces the "still unexplained" note.
-- Whether `0x08040012` really crashes in game is still **unverified** - the tool refuses it as a
-  conservative rule, not as a measured fact.
+- v1.3.2 rejected `0x08040012` as a precaution. See v1.4.2 for the subsequent in-game tests and supported builds.
 
 ## v1.3.1 — 2026-11-26
 

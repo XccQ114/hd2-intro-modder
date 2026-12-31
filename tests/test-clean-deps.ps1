@@ -4,7 +4,7 @@
 param(
     [Parameter(Mandatory)][string]$Root,
     [Parameter(Mandatory)][string]$WorkDir,
-    [string]$Version = '1.4.1.0'
+    [string]$Version = '1.4.2.0'
 )
 $ErrorActionPreference = 'Stop'
 $source = (Get-Item -LiteralPath $Root).FullName
@@ -113,6 +113,10 @@ foreach ($pair in 'none','ffmpeg','ffprobe','ffmpeg ffprobe') {
             [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1])) -cne $dep.path) {
             throw "Dependency path did not round-trip: $pair / $($dep.id)"
         }
+        if ($dep.id -eq 'radvideo64') {
+            if ($dep.radVersion -cne 'unknown' -or $dep.radStatus -cne 'UNTESTED' -or
+                $row[0] -cnotmatch '\|radVersion=unknown\|radStatus=UNTESTED$') { throw 'Missing RAD identity not handled' }
+        } elseif ($row[0] -match '\|rad(?:Version|Status)=') { throw 'RAD status on unrelated dependency' }
         if ($dep.installed -ne $expected -or $dep.auto -ne $auto) { throw "Mismatch: $pair / $($dep.id)" }
     }
 }

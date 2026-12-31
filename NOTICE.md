@@ -95,6 +95,12 @@ files can break your installation - use at your own risk.
 
 ---
 
+## v1.4.2 AI 协作声明 / AI assistance
+
+本项目由 XccQ114 维护。OpenAI Codex（包括 GPT-6.3 Astra）协助开发、测试和独立审查。GPT-6.2 Sol 参与了早期版本的开发。DeepSeek Harness（DeepSeek-V4.1-Flash，推理强度 Max）曾协助早期版本的批量核对和回归分析。
+
+Maintained by XccQ114. OpenAI Codex, including GPT-6.3 Astra, assisted with development, testing and independent review. GPT-6.2 Sol contributed to earlier versions. DeepSeek Harness (DeepSeek-V4.1-Flash with Max reasoning effort) assisted with batch checks and regression analysis for earlier versions.
+
 ## v1.4.0 AI 协作声明 / AI assistance
 
 本版由 XccQ114 维护。OpenAI Codex（GPT-6.3 Astra、GPT-6.2 Sol）协助开发、测试与代码审查。DeepSeek Harness（DeepSeek-V4.1-Flash，推理强度 Max）协助批量核对和回归分析。

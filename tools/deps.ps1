@@ -297,7 +297,7 @@ function Get-DepSpecs {
             name      = 'bink2w64.dll (taken from your game)'
             required  = $true
             auto      = $false
-            condition = 'Required for full-frame verification. With a supplied WEM, a missing decoder skips this check.'
+            condition = 'Extended RAD output requires the game DLL even with a supplied WEM. Only the legacy format can skip full-frame verification with a supplied WEM and an available notice video.'
             note      = 'Commercial DLL, not redistributed. The script reads the copy your Helldivers 2 install already has.'
             url       = ''
             sources   = @()
@@ -325,7 +325,7 @@ function Get-DepStatus {
             }
         }
     }
-    [PSCustomObject]@{
+    $status = [PSCustomObject]@{
         id        = $Spec.id
         name      = $Spec.name
         required  = $Spec.required
@@ -337,6 +337,18 @@ function Get-DepStatus {
         installed = [bool]$path
         path      = $(if ($path) { $path } else { '' })
     }
+    if ($Spec.id -eq 'radvideo64') {
+        # File metadata and a digest only. A dependency check never runs RAD.
+        $identity = $null
+        if ($path) {
+            try { $identity = Get-ToolIdentity $path }
+            catch { $status.installed = $false }
+        }
+        $rad = Get-RadCompatibility $identity
+        $status | Add-Member NoteProperty radVersion $rad.Version
+        $status | Add-Member NoteProperty radStatus $rad.Status
+    }
+    return $status
 }
 
 # ---------------------------------------------------------------- network helpers
@@ -748,6 +760,10 @@ function Format-CheckLines {
         '|depsRoot64=' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($DepsRoot)))
     foreach ($s in $specs) {
         $st = Get-DepStatus -Spec $s
+        $extra = ''
+        if ($st.id -eq 'radvideo64') {
+            $extra = '|radVersion=' + $st.radVersion + '|radStatus=' + $st.radStatus
+        }
         Write-Host ('DEP|id=' + $st.id + '|name=' + $st.name +
             '|installed=' + $(if ($st.installed) { '1' } else { '0' }) +
             '|auto=' + $(if ($st.auto) { '1' } else { '0' }) +
@@ -756,7 +772,7 @@ function Format-CheckLines {
             '|url=' + $st.url +
             '|path=' + $st.path +
             '|path64=' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$st.path)) +
-            '|sources=' + ($st.sources -join ';'))
+            '|sources=' + ($st.sources -join ';') + $extra)
     }
 }
 

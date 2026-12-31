@@ -8,6 +8,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\tools\scripts\encoder.ps1')
 if (!$Patch) { throw 'Specify -Patch with the path to a built .patch_N file.' }
 $patchFile = Get-Item -LiteralPath $Patch
 if ($patchFile -isnot [IO.FileInfo] -or $patchFile.Name -notmatch '\.patch_[0-9]+\z') {
@@ -157,7 +158,10 @@ try {
     $audio = Read-WemHeader $streamReader $wemLength
     $null = Read-BinkHeader $streamReader $v1Offset $v1Length 'video1'
     $intro = Read-BinkHeader $streamReader $v2Offset $v2Length 'video2'
-    if ($intro.Flags -ne 0x40012) { throw ('video2 flags are 0x{0:X}, expected 0x40012.' -f $intro.Flags) }
+    if ($intro.Flags -eq 0x08040012) {
+        if (!$BinkDll) { throw 'Extended video2 requires -BinkDll for full decoding.' }
+        Assert-RadExtendedHeader -Stream $streamReader.BaseStream -Frames $intro.Frames -Offset $v2Offset -Length $v2Length
+    } elseif ($intro.Flags -ne 0x40012) { throw ('Unsupported video2 flags 0x{0:X}.' -f $intro.Flags) }
     if (!$intro.Frames -or $intro.Frames -gt $intro.IndexCapacity) { throw 'video2 has an invalid frame count.' }
     if (!$intro.Width -or !$intro.Height -or !$intro.Rate -or !$intro.Divisor) { throw 'video2 has invalid dimensions or frame rate.' }
 
@@ -173,9 +177,9 @@ try {
     'WEM RIFF/WAVE offset=0 bytes={0} format=0x{1:X4} channels={2} sampleRate={3} samples={4} seconds={5}' -f `
         $wemLength, $audio.Code, $audio.Channels, $audio.SampleRate, $audioSamples, $audioSeconds
     "video1 KB2n offset=$v1Offset bytes=$v1Length"
-    'video2 KB2n offset={0} bytes={1} flags=0x40012 width={2} height={3} frames={4} fps={5} ({6}/{7}) seconds={8}' -f `
+    'video2 KB2n offset={0} bytes={1} flags=0x{9:X} width={2} height={3} frames={4} fps={5} ({6}/{7}) seconds={8}' -f `
         $v2Offset, $v2Length, $intro.Width, $intro.Height, $intro.Frames, $rate.ToString('0.000', $culture),
-        $intro.Rate, $intro.Divisor, $videoSeconds
+        $intro.Rate, $intro.Divisor, $videoSeconds, $intro.Flags
     if ($BinkDll) { Confirm-Video2Decode $streamReader.BaseStream $v2Offset $v2Length $intro.Frames $BinkDll }
     else { 'video2 decode: skipped (pass -BinkDll to verify every frame)' }
 } finally {

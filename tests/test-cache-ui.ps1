@@ -87,10 +87,35 @@ exit 1
     Set-UiField rootDir $dir
     $checkFile = Join-Path $dir 'tools\deps.ps1'
     $checkButton = Get-UiField btnDeps
+    # Hidden forms start under powershell.exe without the packaged build script.
+    $checkButton.Enabled = $true
+    (Get-UiField lblStatus).Text = Get-UiField dependencyStatus
     $quietCheck = $main.GetMethod('CheckDepsQuietly',$instance)
-    $installed = "'DEP|id=python|installed=1|path=python.exe'"
-    foreach ($body in 'exit 0', "$installed; exit 1", "$installed; exit 0") {
-        [IO.File]::WriteAllText($checkFile,$body)
+    $installed = @'
+'CHECK|depsRoot=legacy'
+'DEP|id=radvideo64|installed=1|path=rad.exe|radVersion=2026.12|radStatus=UNTESTED'
+'DEP|id=python|installed=1|path=python.exe'
+'DEP|id=ffmpeg|installed=1|path=ffmpeg.exe'
+'DEP|id=wwise|installed=1|path=wwise.exe'
+'DEP|id=binkdll|installed=1|path=decoder.dll'
+'@
+    $verified = $installed.Replace('UNTESTED','VERIFIED').Replace('2026.12','2025.05')
+    $badRad = $installed.Replace('UNTESTED','INCOMPATIBLE')
+    $extended = $installed.Replace('UNTESTED','EXTENDED')
+    $missingDll = $extended.Replace('id=binkdll|installed=1|path=decoder.dll','id=binkdll|installed=0')
+    $failed = '\u68c0\u6d4b\u5931\u8d25'
+    foreach ($sample in @(
+        @{body='exit 0'; state=$failed},
+        @{body="$installed; exit 1"; state=$failed},
+        @{body="'DEP|id=python|installed=1|path=python.exe'"; state=$failed},
+        @{body=$installed.Replace('id=binkdll','id=python'); state=$failed},
+        @{body=$verified; state='\u5df2\u5b89\u88c5'},
+        @{body=$badRad; state='RAD \u4e0d\u517c\u5bb9'},
+        @{body=$installed; state='RAD \u5f85\u9884\u68c0'},
+        @{body=$missingDll; state='1 \u9879\u7f3a\u5931'},
+        @{body=$extended; state='RAD \u6269\u5c55\u683c\u5f0f'}
+    )) {
+        [IO.File]::WriteAllText($checkFile,$sample.body)
         $checkButton.Text = 'waiting'
         [void]$quietCheck.Invoke($form,$null)
         $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -99,9 +124,37 @@ exit 1
             if ($timer.Elapsed.TotalSeconds -gt 15) { throw 'Dependency check timed out' }
             Start-Sleep -Milliseconds 15
         }
-        $expected = if ($body -eq "$installed; exit 0") { '\u9f50\u5168' } else { '\u68c0\u6d4b\u5931\u8d25' }
-        Assert-Ui ($checkButton.Text -match $expected) "Incorrect dependency check state for $body"
+        Assert-Ui ($checkButton.Text -match $sample.state) "Incorrect dependency state $($checkButton.Text)"
+        if ($sample.body -eq $missingDll -or $sample.body -eq $extended) {
+            $hint = (Get-UiField lblHint).Text
+            Assert-Ui ($hint -match 'bink2w64\.dll' -and $hint -match 'WEM' -and $hint -match '\u9010\u5e27') 'Missing full decode requirement'
+            if ($sample.body -eq $missingDll) {
+                Assert-Ui ($hint -match '\u6e38\u620f\u8def\u5f84' -and $checkButton.ForeColor -eq [Drawing.Color]::Firebrick) 'Missing decoder advice'
+            } else {
+                Assert-Ui ($hint -match '2026\.12' -and (Get-UiField lblStatus).Text -match $sample.state -and
+                    $checkButton.ForeColor -eq [Drawing.Color]::SaddleBrown) 'Extended build treated as verified'
+            }
+        }
+        if ($sample.body -eq $badRad -or $sample.body -eq $installed) {
+            Assert-Ui ((Get-UiField lblStatus).Text -match $sample.state -and (Get-UiField lblHint).Text -match '2026\.12') 'Installed RAD treated as ready'
+        }
     }
+    $preflight = $main.GetMethod('ApplyPreflight',$instance)
+    $preflight.Invoke($form,@('HD2_PREFLIGHT|RAD|HEADER_ONLY'))
+    Assert-Ui ($checkButton.Text -notmatch 'RAD') 'Static warning left on button after preflight'
+    $depType = $assembly.GetType('Hd2IntroModder.DepsForm',$true)
+    $list = $depType.GetMethod('QueryDeps',$static).Invoke($null,@($checkFile.PSObject.BaseObject))
+    $main.GetMethod('ShowDependencySummary',$instance).Invoke($form,(,$list))
+    Assert-Ui ((Get-UiField lblHint).Text -match 'header only' -and (Get-UiField radStatus) -ceq 'HEADER_ONLY' -and
+        $checkButton.Text -notmatch 'RAD') 'Preflight overwritten by delayed static check'
+    $main.GetMethod('BuildFinished',$instance).Invoke($form,@(0))
+    Assert-Ui ((Get-UiField lblHint).Text -match 'header only' -and (Get-UiField lblStatus).Text -notmatch 'exit 0') 'Header-only result lost on completion'
+    $preflight.Invoke($form,@('HD2_PREFLIGHT|RAD|PASS'))
+    Assert-Ui ((Get-UiField lblHint).Text -match 'preflight passed') 'Pass and header-only conflated'
+    $preflight.Invoke($form,@('HD2_PREFLIGHT|RAD|FAIL'))
+    $main.GetMethod('ShowDependencySummary',$instance).Invoke($form,(,$list))
+    Assert-Ui ((Get-UiField lblHint).Text -match 'RAD preflight failed' -and (Get-UiField lblHint).Text -match 'bink2w64' -and
+        $checkButton.Text -notmatch 'RAD') 'Static extended status overwrote a failed preflight'
     Set-UiField scriptPath $fake
     Set-UiField cacheScriptPath $control
     (Get-UiField txtVideo).Text = $fake

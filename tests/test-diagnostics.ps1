@@ -35,7 +35,7 @@ if (!$Check -or $args.Count) { throw 'private command' }
     deps=@(
         @{id="python";installed=$true;path=(Get-Command python.exe -CommandType Application | Select-Object -First 1).Source},
         @{id="ffmpeg";installed=$false;path="private_title"},
-        @{id="radvideo64";installed=$true;path="private_command"},
+        @{id="radvideo64";installed=$true;path="private_command";radVersion="private_build";radStatus="VERIFIED"},
         @{id="wwise";installed="private_ordinary_string"},
         @{id="private_dep";installed=$true}
     )
@@ -68,16 +68,23 @@ sys.exit(1)
 '@
     [IO.File]::WriteAllText($marker,('HD2_RAD_PREFLIGHT_V1|' + ('b'*64) + '|KB2n|0x40012|DECODED|3'))
     $report = Read-Report
-    Assert-Report ($report.version -eq '1.4.1.0' -and $report.outputFreeGiB -ge 0) 'Version or space missing'
+    Assert-Report ($report.version -eq '1.4.2.0' -and $report.outputFreeGiB -ge 0) 'Version or space missing'
     Assert-Report ($report.detected.python -and $report.detected.ffmpeg -is [bool] -and !$report.detected.ffmpeg -and
         $report.detected.radvideo64 -and $null -eq $report.detected.wwise) 'Incorrect dependency status'
     Assert-Report ($report.downloadVersions.python -eq '3.12.10' -and $report.downloadVersions.ffmpeg -eq '8.1.1') 'Download pins'
     Assert-Report ($report.cache.bk2MiB -eq 5120 -and $report.cache.skipped -eq 1) 'Invalid cache summary'
+    Assert-Report ($report.rad.buildHistory -ceq 'VERIFIED') 'Missing advisory status'
     Assert-Report ($report.rad.cacheRecord -ceq 'present' -and $report.rad.lastPreflight -ceq 'FAIL' -and
         $report.lastSpaceCheck -ceq 'INSUFFICIENT') 'Marker incorrectly treated as current pass'
     Assert-Report ($report.deployment.conflict -and $report.deployment.incomplete -and
         $report.deployment.deployed -eq 2 -and $null -eq $report.deployment.checked) 'Invalid deployment summary'
     Assert-Report ($report.subtitles.status -ceq 'CUE_CHANGED' -and $report.subtitles.language -ceq 'fr-FR') 'Lost subtitle category'
+    $normal = [IO.File]::ReadAllText((Join-Path $tools 'deps.ps1'))
+    Write-Fixture 'deps.ps1' ($normal.Replace('VERIFIED','EXTENDED'))
+    [IO.File]::WriteAllText($marker,('HD2_RAD_PREFLIGHT_V1|' + ('a'*64) + '|KB2n|0x08040012|DECODED|3'))
+    $extended = Read-Report
+    Assert-Report ($extended.rad.buildHistory -ceq 'EXTENDED' -and $extended.rad.cacheRecord -ceq 'present') 'Lost extended status'
+    Write-Fixture 'deps.ps1' $normal
     Write-Fixture 'intro-subtitles.py' "print('HD2_SUBTITLE_DIAG|OK|fr-FR')"
     Assert-Report ((Read-Report).subtitles.status -ceq 'OK') 'Valid subtitle response ignored'
     Write-Fixture 'intro-subtitles.py' "print('HD2_SUBTITLE_DIAG|OK|fr-FR\nprivate_error')"
@@ -88,12 +95,16 @@ param([string]$GameDir,[switch]$Json)
 '{"ok":true,"conflict":false,"unknown":false,"checkedCount":"private_value","deployedCount":2}'
 '@
     [IO.File]::WriteAllText($marker,'private_marker')
+    $savedDeps = [IO.File]::ReadAllText((Join-Path $tools 'deps.ps1'))
+    Write-Fixture 'deps.ps1' ($savedDeps.Replace('VERIFIED','private_value'))
     $bad = Read-Report
+    Assert-Report ($bad.rad.buildHistory -ceq 'unknown') 'Unlisted encoder status'
+    Write-Fixture 'deps.ps1' $savedDeps
     Assert-Report ($null -eq $bad.deployment -and $null -eq $bad.cache -and
         $bad.rad.cacheRecord -eq 'invalid' -and $bad.downloadVersions.ffmpeg -eq 'unknown' -and
         $bad.subtitles.status -eq 'unknown') 'Malformed response accepted'
     Assert-Report ((Read-Report 'private_locale').subtitles.language -eq 'unknown') 'Unlisted locale accepted'
-    Assert-Report ([IO.Directory]::GetFiles($target).Length -eq 4) 'Reused report file'
+    Assert-Report ([IO.Directory]::GetFiles($target).Length -eq 5) 'Reused report file'
     Assert-Report (![IO.Directory]::GetFileSystemEntries($game).Length) 'Game was modified'
     # Combine the production read-only helpers on an isolated, changed index.
     [void][IO.Directory]::CreateDirectory((Join-Path $tools 'scripts'))
@@ -118,7 +129,7 @@ if (!$Json -or !$GameDir) { throw 'Missing game fixture' }
         [IO.Directory]::GetFileSystemEntries($data).Length -eq 1) 'Game index fixture modified'
     $errorLine = @(& $exporter -GameDir $root *>&1)
     Assert-Report ($LASTEXITCODE -eq 1 -and $errorLine.Count -eq 1 -and
-        $errorLine[0] -ceq 'HD2_DIAGNOSTICS_ERROR' -and [IO.Directory]::GetFiles($target).Length -eq 5) 'Unsafe destination accepted'
+        $errorLine[0] -ceq 'HD2_DIAGNOSTICS_ERROR' -and [IO.Directory]::GetFiles($target).Length -eq 6) 'Unsafe destination accepted'
     [IO.Directory]::Move($target,(Join-Path $root 'saved'))
     $external = Join-Path $root 'outside'
     [void][IO.Directory]::CreateDirectory($external)

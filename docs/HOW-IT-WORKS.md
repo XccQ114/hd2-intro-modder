@@ -7,7 +7,7 @@
 ```
 your-video.mp4
    │
-   ├─[1] encode   radvideo64.exe bink2c /V6344  ──▶  video.bk2 (flags=0x40012)
+   ├─[1] encode   radvideo64.exe bink2c /V6344  ──▶  video.bk2 (KB2n)
    │
    ├─[2] audio    FFmpeg ──▶ audio.wav ──▶ WwiseConsole ──▶ audio.wem
    │
@@ -45,7 +45,7 @@ Each job gets its own output\work-<ID> and decoder directory. Cleanup and quaran
 - NVENC entries also include graphics adapter and driver information. If this information is unavailable, GPU caching is skipped. An NVENC failure leads to a separate libx264 lookup.
 - The BK2 key uses the SHA256 of the actual RAD input, the encoder path, version and full hash, and `bink2c /V6344`. Identical intermediate bytes permit reuse even after a new conversion.
 - After packaging and optional compression succeed, `tools\scripts\cache.ps1` streams metadata and media into a single temporary file for atomic publication under `output\.hd2-cache-v1\`. Reads copy into the current work directory and check length and SHA256. Invalid entries trigger a rebuild of that stage. Cache write failures produce a warning.
-- BK2 publication requires `KB2n`, `0x40012` and full decoding. The record includes the frame count and hashes of the verifier and DLL. Every hit repeats the header checks and full decoding with the current tools. Failure blocks packaging and evicts only the entry that was read, preserving any concurrent replacement. The existing `-Wem` exception for a missing DLL skips verification explicitly and disables BK2 caching.
+- BK2 publication requires `KB2n`, the flags expected for the encoder build and full decoding. The record includes the frame count and hashes of the verifier and DLL. Every hit repeats the header checks and full decoding with the current tools. Failure blocks packaging and evicts only the entry that was read, preserving any concurrent replacement. A missing DLL disables BK2 caching and stops extended builds.
 - `-ForceRebuild` bypasses both reads and refreshes eligible entries after successful packaging. `-NoCache` disables reads, writes and quota checks for the current run. The switches are mutually exclusive. The GUI resets the force option when the build process starts.
 - GUI events use `HD2_CACHE|L1|HIT` with L1 for FFmpeg and L2 for BK2. States include `HIT`, `MISS`, `SKIP`, `FORCE`, `OFF` and `REJECT`. A rejection supersedes the earlier hit. The GUI drains redirected output before reporting the final build result.
 
@@ -57,7 +57,7 @@ Each job gets its own output\work-<ID> and decoder directory. Cleanup and quaran
 
 ## 3. Dependency detection
 
-### Verification and recovery in v1.4.1
+### Verification and recovery
 
 Both the installer and the build use `tools/scripts/deps-root.ps1`. For a project on the system drive, recoverable transactions and complete installations take precedence over free space. The GUI passes the confirmed directory to the installer. Checks are read-only. Explicit downloads can recover interrupted replacements.
 
@@ -65,7 +65,7 @@ Both the installer and the build use `tools/scripts/deps-root.ps1`. For a projec
 
 Before replacing a directory the installer flushes a journal containing the dependency type and a random identifier. It renames the current directory to a backup, then moves the verified payload into place. If the live directory is missing on retry, recovery uses the exact sibling backup referenced by that journal. Invalid journals and missing required backups stop recovery. Older backups remain untouched.
 
-`rad-preflight.ps1` uses three synthetic 720p frames with the actual encoder and flags. Only KB2n, `0x40012` and a native 3/3 decode qualify for a separate record keyed by tool and script fingerprints. Final validation still runs. A direct-input BK2 cache hit can bypass the encoder entirely.
+`rad-preflight.ps1` uses three synthetic 720p frames with the actual encoder and flags. Only KB2n, the flags expected for the encoder build and a native 3/3 decode qualify for a separate record keyed by tool and script fingerprints. Final validation still runs. A direct-input BK2 cache hit can bypass the encoder entirely.
 
 `disk-space.ps1` combines estimates per volume for work, caches, patches and ZIPs. A short audio track can produce a smaller PCM file. Before packaging, measured lengths and both 16-byte alignments determine the actual pair size. Inaccessible volumes require a manual check.
 
@@ -106,7 +106,7 @@ An explicit `-GameDir` (game root or its `bin\` folder) selects only that instal
 
 Before packaging, the script stages binktest.exe and the game decoder in %TEMP%\hd2_bink_<ID>\. The game directory stays untouched. The DLL is never bundled.
 
-> A missing DLL stops the default flow. With -Wem and an available notice video the build reports a skipped decode instead. Rebuild the decoder tool with tools/binktest/build-binktest.ps1.
+> Only the legacy format allows a skipped decode when the DLL is missing, the notice video is available and you supply `-Wem`. This disables BK2 caching. `EXTENDED` requires the local game DLL. Rebuild the decoder tool with tools/binktest/build-binktest.ps1.
 
 Detected Wwise / wproj / game paths are written back to `config.json` (`Save-Cfg`) to speed up the next run.
 > `config.json` is read **defensively**: any missing key falls back to a default. Earlier versions used the raw `ConvertFrom-Json` object as the config, so a file missing one key threw "property cannot be found on this object" while saving a newly detected path - fixed.
@@ -117,11 +117,11 @@ Detected Wwise / wproj / game paths are written back to `config.json` (`Save-Cfg
 - Locate radvideo64 → check paths are pure ASCII (radvideo64 uses ANSI; CJK paths hang it).
 - Non-ASCII paths are copied to `%TEMP%\hd2_encode_tmp\`, encoded, copied back (transparent).
 - The one correct command: `radvideo64.exe bink2c <in.mp4> <out.bk2> /V6344`.
-- Output `.bk2` header flags **must be `0x40012`** (`0x40010` crashes the game; header-patching does not help).
+- Preflight, fresh encodes and cache hits require `KB2n` and an exact flags match. `EXTENDED` requires `0x08040012`. All other builds, including unknown ones, require `0x40012`.
 
 #### Measured `/V` -> flags mapping, and the (inferred) bit meanings
 
-> Evidence levels, kept apart on purpose: the flags **numbers** below are byte-measured here (same clip, one `/V` switch changed per run). The "meaning" column is **inferred** from those numbers plus RAD's own `/V` documentation - RAD publishes no flags bit map. The only hard rule verified over and over is: **the game accepts `0x40012` from a `KB2n` container; `0x40010` crashes in game.**
+> The table shows legacy results for the same clip with one `/V` setting changed per run. The values come from the headers. The bit meanings are inferred from those measurements and RAD documentation. In legacy playback tests, `0x40012` worked and `0x40010` crashed the game.
 
 Same clip, reading `.bk2` header `+0x24`:
 
@@ -130,7 +130,7 @@ Same clip, reading `.bk2` header `+0x24`:
 | (no `/V`) | `0x40010` | default slice setting → **crashes in game** |
 | `2248` (200+2048) | `0x40010` | slice parameter 2048 |
 | `4296` (200+4096) | `0x40011` | slice parameter 4096 |
-| **`6344` (200+6144)** | **`0x40012`** | slice parameter 6144 ← **what the game needs** |
+| **`6344` (200+6144)** | **`0x40012`** | slice parameter 6144 ← **legacy format** |
 | `8392` (200+8192) | `0x40013` | slice parameter 8192 |
 | `270` (RAD calls it HDR) | `0x40014` | bit 2 set |
 | `270+6144` | `0x40016` | bit 2 + slice bits |
@@ -142,21 +142,24 @@ Same clip, reading `.bk2` header `+0x24`:
 - bit 2 appears only on the `/V` values RAD labels HDR, and those files also change `+0x2C` feature code and `+0x34` layout - it looks more like "another header profile" than a proven HDR flag.
 - bit 4 (`0x10`) is set on every `KB2*` output but has no matching `/V` switch, so its job is unknown - the report therefore only says "bit 4 set/clear" and explains nothing further. It is also why two different flags can decode to the same text (`0x40002` vs `0x40012` differ only in bit 4).
 
-**Encoder identity**: with the same `/V6344`, both verified builds on the maintainer machine (RAD Video Tools **2025.05**, `sha256 00df5b03a4e5…` and **2026.06**, `sha256 783c15fd5b35…`) always produce `0x40012`. `tools\scripts\encoder.ps1` supplies the same search order for dependency detection, builds and standalone encoding. The console shows the absolute path, version and first 12 SHA256 characters. Cache records and rejection reports retain the full hash. The build passes the path and full digest to `encode.ps1`. The child checks the digest before invoking that executable.
+**RAD encoder test results**
 
-**`0x08040012` (bit 27): traced to the encoder build (2026-11-26)**
+`tools\scripts\encoder.ps1` defines the search order for dependency checks, builds and standalone encoding. In v1.4.2 the tool matches the full file version and SHA-256 of `radvideo64.exe` against built-in test records. The table shows the same 12-character prefixes as the console. The build passes the path and full hash to `encode.ps1`, which checks the hash again before invoking the encoder.
 
-Same clip, three encoder builds measured:
+| RAD build | SHA-256 prefix | Flags with `/V6344` |
+|---|---|---|
+| 2025.05 | `00df5b03a4e5` | `0x00040012` ✅ |
+| 2026.06 | `783c15fd5b35` | `0x00040012` ✅ |
+| 2026.11 | `c14a2c016f7e` | `0x08040012` `EXTENDED` (tested in game) |
+| 2026.12 | `4ff8d776859e` | `0x08040012` `EXTENDED` (tested in game) |
 
-| RAD Video Tools build | `/V6344` writes |
-|---|---|
-| 2025.05 | `0x00040012` ✅ |
-| 2026.06 | `0x00040012` ✅ |
-| **2026.11 (currently RAD's newest download)** | **`0x08040012`** ❌ |
+On 2026-12-31 each of the four Windows x64 builds encoded two synthetic clips (3 frames at 720p30 and 48 frames at 1080p24). The old check rejected 2026.11 and the official 2026.12 download before decoding. A follow-up offline test kept the headers intact. The local game decoder `bink2w64.dll` (2023.02) decoded 3/3 and 48/48 frames for every build. All eight clips were byte-identical after package readback and decoded again successfully.
 
-Switching switches does not help on 2026.11: `/V200` → `0x08040012`, `/V2248` → `0x05040010`, `/V8392` → `0x0E040013`, `/V270` → `0x0A040016` - the extra high bit stays. **Installing 2026.06 or older is the fix**, which matches the external report ("do not use the November build"). Since v1.3.2 the tool prints a `[WARN]` during the dependency scan for any encoder `>= 2026.11`, and the mismatch report carries an `advice` line.
+Each newer encoder also produced a 22-second 720p30 intro with audio. Both packages decoded 660/660 frames after extraction and played through to the title screen in Helldivers 2 on Steam build 27243501. The tests did not exercise skipping or independently measure speaker output or audio synchronization.
 
-Note: whether `0x08040012` actually crashes in game is **not verified** (we did not run the game on the reporter's machine). The tool refuses it as a conservative rule, not as a measured fact.
+Only an exact match for both the full version and SHA-256 of either newer build enables `EXTENDED`. For silent samples the frame index moves from `0x30` to `0x50`. The in-game samples have one embedded BK2 audio track with 12 bytes of descriptors, so the index starts at `0x5c`. The extended format accepts zero or one embedded track. The WEM remains separate. Packaging preserves the extended header and flags, including bit 27. Full decoding with the game DLL is mandatory even with `-Wem`. Supply `-BinkDll` when checking extended packages with `tests/test-built-mod.ps1`. A different hash with the same version triggers preflight as an unknown build. Use `-ForceRebuild` after switching encoders to repeat preflight.
+
+The script uses `/V6344`. Flags alone cannot identify the setting. On 2026.11, `/V200` also produced `0x08040012`. The other tested settings `/V2248`, `/V8392` and `/V270` produced `0x05040010`, `0x0E040013` and `0x0A040016` respectively.
 
 ### Layer 2 — audio (FFmpeg and WwiseConsole)
 ```
@@ -194,7 +197,7 @@ The packager writes in 1 MiB blocks, checks lengths, signatures and patch fields
 
 ## 5. Hard rules
 
-1. **Video must be `bink2c /V6344`** (flags=0x40012) — the game's bundled bink2w64.dll only accepts this mode; `0x40010` crashes, and patching the header alone does not help.
+1. **Encode with `bink2c /V6344`** and preserve the original header. Editing flags cannot repair the bitstream.
 2. **Audio is a Wwise Vorbis wem**, not the BINK track — the game plays the wem at the stream start via the Wwise engine.
 3. **Patch numbers must be 0..N with no gaps** — a gap makes the game ignore the mod (`--num` defaults to 0).
 4. Aspect-preserving scale and padding apply below 720p and above 2560×1440. Only rates over 60 fps are capped.

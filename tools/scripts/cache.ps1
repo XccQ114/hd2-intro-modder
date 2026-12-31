@@ -14,9 +14,14 @@ function New-VideoCacheEntry([string]$Directory, [string]$Stage, $Recipe) {
 }
 
 function New-Bk2CacheEntry([string]$Directory, [string]$InputHash, $Encoder) {
-    return New-VideoCacheEntry $Directory 'bk2' ([ordered]@{
+    $recipe = [ordered]@{
         InputSHA256=$InputHash; Encoder=$Encoder; Command='bink2c'; Switch=$RadSwitch
-    })
+    }
+    # Keep existing standard L2 keys. An extended build must never reuse an
+    # entry made under the earlier, standard-only policy for the same encoder.
+    $compatibility = Get-RadCompatibility $Encoder
+    if ($compatibility.Status -ceq 'EXTENDED') { $recipe.ExpectedFlags = $compatibility.ExpectedFlags }
+    return New-VideoCacheEntry $Directory 'bk2' $recipe
 }
 
 # This record describes the original validation only. The current build must

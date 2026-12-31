@@ -30,8 +30,8 @@ function Wait-FakeCheck {
     Assert-DeploymentUi ((Get-DialogField check).Enabled -and (Get-DialogField game).Enabled -and
         (Get-DialogField browse).Enabled) 'Controls not restored'
 }
-Assert-DeploymentUi ($assembly.GetName().Version.ToString() -eq '1.4.1.0') 'Assembly version'
-Assert-DeploymentUi ([Diagnostics.FileVersionInfo]::GetVersionInfo($path).FileVersion -eq '1.4.1.0') 'File version'
+Assert-DeploymentUi ($assembly.GetName().Version.ToString() -eq '1.4.2.0') 'Assembly version'
+Assert-DeploymentUi ([Diagnostics.FileVersionInfo]::GetVersionInfo($path).FileVersion -eq '1.4.2.0') 'File version'
 
 $root = Join-Path ([IO.Path]::GetTempPath()) ('hd2_deploy_' + [guid]::NewGuid().ToString('N'))
 $dialog = $null
@@ -117,6 +117,11 @@ exit 0
     [IO.File]::WriteAllText((Join-Path $tools 'deps.ps1'),@'
 param([switch]$Check,[switch]$Lines)
 if (!$Check -or !$Lines -or $args.Count) { throw 'Expected a read-only dependency query' }
+'CHECK|depsRoot=legacy'
+'DEP|id=radvideo64|installed=0'
+'DEP|id=wwise|installed=0'
+'DEP|id=binkdll|installed=0'
+'DEP|id=ffmpeg|installed=0'
 $python = (Get-Command python -ErrorAction Stop).Source
 'DEP|id=python|installed=1|path=lossy|path64=' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($python))
 '@)
@@ -246,6 +251,17 @@ if (!$Download -or $args.Count -or $Which -cne 'python,ffmpeg' -or $Source -cne 
             $entry = $parseDep.Invoke($null,@($prefix + "legacy|path64=$bad"))
             Assert-DeploymentUi (!$entry.Path -and !$entry.Installed) 'Malformed encoded Python path accepted'
         }
+        $radPrefix = 'DEP|id=radvideo64|installed=1|path=rad.exe|radVersion='
+        foreach ($version in 'unknown','2026.00','2026.13','2026.12x') {
+            $entry = $parseDep.Invoke($null,@($radPrefix + $version + '|radStatus=VERIFIED'))
+            Assert-DeploymentUi ($entry.RadVersion -eq 'unknown' -and $entry.RadStatus -eq 'UNTESTED') 'Unknown build trusted'
+        }
+        foreach ($invalid in 'unknown|radStatus=EXTENDED','2026.12|radStatus=extended','2026.12|radStatus=EXTENDED_OK','2026.11') {
+            $entry = $parseDep.Invoke($null,@($radPrefix + $invalid))
+            Assert-DeploymentUi ($entry.RadStatus -ceq 'UNTESTED') 'Inferred extended compatibility from an invalid status or version'
+        }
+        $entry = $parseDep.Invoke($null,@($radPrefix + '2026.12.123.4|radStatus=UNTESTED'))
+        Assert-DeploymentUi ($entry.RadVersion -eq '2026.12.123.4' -and $entry.RadStatus -eq 'UNTESTED') 'Extended version lost'
         $parser = $depType.GetMethod('ParseCheckLine',$static)
         $validate = $depType.GetMethod('ValidateDownloadRoot',$instance)
         $dest = [IO.Path]::Combine($project,'deps')
@@ -265,14 +281,211 @@ if (!$Download -or $args.Count -or $Which -cne 'python,ffmpeg' -or $Source -cne 
         $confirmed = $validate.Invoke($dep,@($dest + '\'))
         Assert-DeploymentUi ($confirmed -ceq $dest) 'First install path rejected'
         $tail = $depType.GetMethod('DownloadArguments',$static).Invoke($null,@($confirmed,'python,ffmpeg','python=a;ffmpeg=b'))
-        $output = $depType.GetMethod('RunSync',$instance).Invoke($dep,@($tail))
+        $output = $depType.GetMethod('RunSync',$static).Invoke($null,@($probe.PSObject.BaseObject,$tail,10000,[Threading.CancellationToken]::None))
         Assert-DeploymentUi ($output.Count -eq 1 -and $output[0] -ceq $b64) 'Confirmed destination changed in transit'
         [IO.File]::WriteAllText($dest,'occupied')
         Assert-DeploymentUi (!$validate.Invoke($dep,@($dest))) 'Regular file accepted as a directory'
         [IO.File]::Delete($dest)
         [void][IO.Directory]::CreateDirectory($dest)
         Assert-DeploymentUi ($validate.Invoke($dep,@($dest)) -ceq $dest) 'Existing directory rejected'
-    } finally { $dep.Dispose() }
+
+        # Hidden dependency panel. Synthetic helpers only, including -TestSources.
+        [void]$dep.Handle
+        foreach ($control in $dep.Controls) { [void]$control.Handle }
+        $previousCrossThread = [Windows.Forms.Control]::CheckForIllegalCrossThreadCalls
+        [Windows.Forms.Control]::CheckForIllegalCrossThreadCalls = $true
+        function Get-DepControl([string]$Name) { $depType.GetField($Name,$instance).GetValue($dep) }
+        $grid = Get-DepControl grid
+        $log = Get-DepControl txtLog
+        $download = Get-DepControl btnDownload
+        $refresh = Get-DepControl btnRefresh
+        $test = Get-DepControl btnTest
+        function Invoke-DepFixture([string]$body,[string]$action='RunCheck') {
+            $log.Clear()
+            [IO.File]::WriteAllText($probe,$body)
+            if ($action -eq 'Timeout') {
+                $depType.GetMethod('RunQuery',$instance).Invoke($dep,@($false,500))
+            } else { $depType.GetMethod($action,$instance).Invoke($dep,$null) }
+            Assert-DeploymentUi (!$download.Enabled -and !$test.Enabled -and !$refresh.Enabled) 'Dependency controls not locked'
+            if ($action -ne 'RunTestSources') {
+                Assert-DeploymentUi (!$grid.Rows.Count -and !(Get-DepControl depsRoot) -and !(Get-DepControl lblDetail).Text) 'Stale check during refresh'
+            }
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            while (Get-DepControl busy) {
+                [Windows.Forms.Application]::DoEvents()
+                if ($timer.Elapsed.TotalSeconds -gt 15) { throw 'Dependency query stalled' }
+                Start-Sleep -Milliseconds 10
+            }
+            Assert-DeploymentUi ($refresh.Enabled -and $grid.Enabled -and !$dep.Visible) 'Dependency controls did not recover'
+        }
+        $legacy = @'
+param([switch]$Check,[switch]$Lines)
+if (!$Check -or !$Lines -or $args.Count) { exit 17 }
+'CHECK|depsRoot64=ROOT64'
+'DEP|id=radvideo64|installed=1|path=rad.exe|url=vendor'
+'DEP|id=python|installed=0|auto=1|url=primary|sources=primary;mirror'
+'DEP|id=ffmpeg|installed=0'
+'DEP|id=wwise|installed=0'
+'DEP|id=binkdll|installed=0'
+'@
+        $legacy = $legacy.Replace('ROOT64',$b64)
+        $complete = $legacy.Replace('url=vendor','url=vendor|radVersion=2026.12|radStatus=INCOMPATIBLE')
+        Invoke-DepFixture $legacy
+        Assert-DeploymentUi ($grid.Rows.Count -eq 5 -and $grid.Rows[0].Tag.RadStatus -eq 'UNTESTED' -and
+            $grid.Rows[0].Tag.RadVersion -eq 'unknown') 'Legacy check upgraded to verified'
+        Invoke-DepFixture ($complete.Replace('INCOMPATIBLE','EXTENDED'))
+        $extendedRow = $grid.Rows[0]
+        $detail = Get-DepControl lblDetail
+        Assert-DeploymentUi ($extendedRow.Tag.RadStatus -ceq 'EXTENDED' -and
+            $extendedRow.Cells['state'].Style.ForeColor -eq [Drawing.Color]::SaddleBrown -and
+            $extendedRow.Cells['state'].Value -match '\u6269\u5c55\u683c\u5f0f' -and
+            $detail.Text -match '2026\.12.+bink2w64\.dll.+WEM' -and $log.Text -match 'bink2w64\.dll.+WEM') 'Extended guidance missing'
+        $grid.CurrentCell = $grid.Rows[4].Cells['name']
+        $grid.Rows[4].Selected = $true
+        Assert-DeploymentUi ($detail.Text -match 'RAD.+DLL.+WEM' -and $detail.Text -match '\u9010\u5e27') 'Missing DLL requirement for external audio'
+        Invoke-DepFixture ($complete + [Environment]::NewLine + '[Console]::Error.Write("e" * 1048576)')
+        Assert-DeploymentUi ($grid.Rows.Count -eq 5 -and $download.Enabled -and $test.Enabled -and
+            $grid.Rows[0].Cells['state'].Style.ForeColor -eq [Drawing.Color]::Firebrick -and
+            $grid.Rows[0].Cells['name'].Value -match '2026\.12' -and (Get-DepControl lblDetail).Text -match '2026\.12' -and
+            (Get-DepControl depsRoot) -ceq $dest) "Valid check lost: $($log.Text)"
+        $sources = @'
+param([switch]$TestSources,[switch]$Lines)
+if (!$TestSources -or !$Lines -or $args.Count) { exit 18 }
+'SRC|id=radvideo64|url=vendor|http=000|ms=1|ok=0|kind=info'
+'SRC|id=python|url=primary|http=000|ms=1|ok=0|kind=download'
+'SRC|id=python|url=mirror|http=000|ms=1|ok=0|kind=download'
+'@
+        Invoke-DepFixture $sources RunTestSources
+        Assert-DeploymentUi ($log.Text -notmatch 'ERROR' -and $grid.Rows[0].Cells['reach'].Value -match '000' -and
+            $grid.Rows[0].Cells['reach'].Style.ForeColor -eq [Drawing.Color]::Firebrick) 'Offline source treated as script failure'
+        foreach ($bad in "$sources; exit 9",$sources.Replace('url=mirror','url=primary'),"'SRC|id=python|ok=1'",'exit 0') {
+            Invoke-DepFixture $bad RunTestSources
+            Assert-DeploymentUi ($test.Enabled -and $download.Enabled -and $log.Text -match 'Probe failed' -and
+                !$grid.Rows[0].Cells['reach'].Value -and $grid.Rows.Count -eq 5) 'Probe failure retained reachability or removed checklist'
+        }
+        Invoke-DepFixture ($sources.Replace('000','200').Replace('ok=0','ok=1')) RunTestSources
+        Assert-DeploymentUi ($grid.Rows[1].Cells['reach'].Style.ForeColor -eq [Drawing.Color]::ForestGreen) 'Probe recovery failed'
+        foreach ($bad in "$complete; [Console]::Error.Write('fixture-error'); exit 7", 'exit 0',
+            $legacy.Replace('id=wwise','id=ffmpeg'),"'CHECK|depsRoot64=$b64'; 'DEP|id=python|installed=0'") {
+            Invoke-DepFixture $bad
+            Assert-DeploymentUi (!$test.Enabled -and !$download.Enabled -and !$grid.Rows.Count -and !(Get-DepControl depsRoot) -and
+                !(Get-DepControl lblDetail).Text -and (Get-DepControl lblRoot).Text -match 'check failed') 'Failed refresh retained usable data'
+            if ($bad -match 'fixture-error') { Assert-DeploymentUi ($log.Text -match 'exit 7 fixture-error') 'Lost stderr or exit code' }
+        }
+        Invoke-DepFixture 'Start-Sleep -Seconds 45' Timeout
+        Assert-DeploymentUi (!$test.Enabled -and !$download.Enabled -and $log.Text -match 'timed out') 'Timeout ignored'
+        Invoke-DepFixture ($complete.Replace('INCOMPATIBLE','VERIFIED').Replace('2026.12','2025.05'))
+        Assert-DeploymentUi ($grid.Rows[0].Cells['state'].Style.ForeColor -eq [Drawing.Color]::ForestGreen -and
+            $download.Enabled -and $test.Enabled) 'Refresh failed to recover'
+
+        # Pause the message pump until the fake download exits, controlling whether
+        # closing occurs before or after its callbacks. The same script handles refresh.
+        $stream = $legacy.Replace('param([switch]$Check,[switch]$Lines)',@'
+param([switch]$Check,[switch]$Lines,[switch]$Download,[int]$Result)
+if ($Download) {
+    # No trailing newlines: both final messages are only delivered at EOF.
+    [Console]::Out.Write('fixture-out')
+    [Console]::Error.Write('fixture-err')
+    if ($Result -lt 0) { Start-Sleep -Seconds 10 }
+    exit $Result
+}
+'@)
+        [IO.File]::WriteAllText($probe,$stream)
+        $startStream = $depType.GetMethod('StartStream',$instance)
+        $procField = $depType.GetField('proc',$instance)
+        foreach ($code in 0,7) {
+            $log.Clear()
+            $startStream.Invoke($dep,@("-Download -Result $code"))
+            $child = Get-DepControl proc
+            $handle = $child.SafeHandle
+            Assert-DeploymentUi ((Get-DepControl busy) -and !$refresh.Enabled -and $child.WaitForExit(8000)) 'Stream failed to start or exit'
+            if (!$code) {
+                $cancelClose = [Windows.Forms.FormClosingEventHandler]{ param($sender,$eventArgs) $eventArgs.Cancel = $true }
+                $dep.add_FormClosing($cancelClose)
+                try { $dep.Close() } finally { $dep.remove_FormClosing($cancelClose) }
+                Assert-DeploymentUi (!$dep.IsDisposed -and !$handle.IsClosed) 'Cancelled close discarded the download'
+            }
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            while (Get-DepControl busy) {
+                [Windows.Forms.Application]::DoEvents()
+                if ($timer.Elapsed.TotalSeconds -gt 15) { throw 'Stream refresh stalled' }
+                Start-Sleep -Milliseconds 10
+            }
+            $expected = if ($code) { '\u9000\u51fa\u7801 7' } else { '\u4e0b\u8f7d\u6d41\u7a0b\u7ed3\u675f' }
+            Assert-DeploymentUi ($log.Text -match $expected -and $log.Text -match 'fixture-out' -and $log.Text -match 'fixture-err' -and
+                $refresh.Enabled -and $grid.Rows.Count -eq 5 -and @($log.Lines -match 'deps.ps1 -Check -Lines').Count -eq 1) "Lost stream result or refresh: $($log.Text)"
+            Assert-DeploymentUi ($handle.IsClosed -and !(Get-DepControl proc)) 'Completed download process retained'
+        }
+        $postDownload = $depType.GetMethod('PostDownload',$instance)
+        foreach ($scenario in 'closed','dispose') {
+            $panel = [Activator]::CreateInstance($depType,$instance,$null,@($probe.PSObject.BaseObject,$project.PSObject.BaseObject),$null)
+            try {
+                [void]$panel.Handle
+                $streamLog = $depType.GetField('txtLog',$instance).GetValue($panel)
+                [void]$streamLog.Handle
+                $code = if ($scenario -eq 'dispose') { -1 } else { 0 }
+                $startStream.Invoke($panel,@("-Download -Result $code"))
+                $child = $procField.GetValue($panel)
+                $handle = $child.SafeHandle
+                if ($scenario -eq 'dispose') {
+                    $watch = [Diagnostics.Process]::GetProcessById($child.Id)
+                    try {
+                        $panel.Dispose()
+                        Assert-DeploymentUi ($watch.WaitForExit(3000)) 'Download survived panel disposal'
+                    } finally { $watch.Dispose() }
+                } else {
+                    Assert-DeploymentUi ($child.WaitForExit(8000)) 'Download fixture stalled'
+                    # Modal FormClosed precedes Dispose. Pump pending log/exit work in this gap.
+                    $before = $streamLog.Text
+                    $postDownload.Invoke($panel,@($child,[Action]{ $streamLog.AppendText('queued') }))
+                    $closed = [Windows.Forms.FormClosedEventArgs]::new([Windows.Forms.CloseReason]::UserClosing)
+                    $depType.GetMethod('OnFormClosed',$instance).Invoke($panel,@($closed))
+                    [Windows.Forms.Application]::DoEvents()
+                    Assert-DeploymentUi ($streamLog.Text -ceq $before) 'Closed panel accepted queued updates'
+                    $panel.Dispose()
+                }
+                # Also test the synchronous post itself, since Exited may still await EOF.
+                $postDownload.Invoke($panel,@($child,[Action]{ throw 'Late callback ran' }))
+                [Diagnostics.Process].GetMethod('OnExited',$instance).Invoke($child,$null)
+                Assert-DeploymentUi (!$panel.IsHandleCreated -and !$streamLog.IsHandleCreated) 'Late exit revived the panel'
+                Assert-DeploymentUi ($handle.IsClosed -and !$procField.GetValue($panel)) "Stream process retained: $scenario"
+            } finally { $panel.Dispose() }
+        }
+
+        # A hidden window closing between probes must stop its own helper.
+        foreach ($action in 'RunTestSources','RunCheck') {
+            $closing = if ($action -eq 'RunTestSources') { $dep } else {
+                [Activator]::CreateInstance($depType,$instance,$null,@($probe.PSObject.BaseObject,$project.PSObject.BaseObject),$null)
+            }
+            try {
+                [void]$closing.Handle
+                $marker = Join-Path $project $action
+                [IO.File]::WriteAllText($probe,@'
+param([switch]$Check,[switch]$TestSources,[switch]$Lines)
+$name = if ($TestSources) { 'RunTestSources' } else { 'RunCheck' }
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'starting'),[string]$PID)
+[IO.File]::Move((Join-Path $PSScriptRoot 'starting'),(Join-Path $PSScriptRoot $name))
+Start-Sleep -Seconds 10
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'extra-probe'),'unexpected')
+'@)
+                $depType.GetMethod($action,$instance).Invoke($closing,$null)
+                $timer = [Diagnostics.Stopwatch]::StartNew()
+                while (![IO.File]::Exists($marker)) {
+                    [Windows.Forms.Application]::DoEvents()
+                    if ($timer.Elapsed.TotalSeconds -gt 8) { throw 'Cancellation fixture did not start' }
+                    Start-Sleep -Milliseconds 10
+                }
+                $helper = [Diagnostics.Process]::GetProcessById([int][IO.File]::ReadAllText($marker))
+                try {
+                    $closing.Close()
+                    Assert-DeploymentUi ($helper.WaitForExit(3000) -and ![IO.File]::Exists((Join-Path $project 'extra-probe'))) "Orphaned $action"
+                } finally { $helper.Dispose() }
+            } finally { $closing.Dispose() }
+        }
+    } finally {
+        if ($null -ne $previousCrossThread) { [Windows.Forms.Control]::CheckForIllegalCrossThreadCalls = $previousCrossThread }
+        $dep.Dispose()
+    }
     Write-Host "$script:checks deployment UI checks passed."
 } finally {
     if ($dialog) { $dialog.Dispose() }

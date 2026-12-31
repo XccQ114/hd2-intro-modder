@@ -227,34 +227,13 @@ function Save-Cfg {
 }
 
 # ---- finders ----
-# RAD Video Tools 2026.11 (the current download as of 2026-11-26) writes an extra flags bit on
-# top of the accepted value. Measured locally on 2026.11 with the same clip, versus 2025.05 and
-# 2026.06 which both produce the plain 0x40012:
-#     /V6344 -> 0x08040012    /V200 -> 0x08040012    /V2248 -> 0x05040010
-#     /V8392 -> 0x0E040013    /V270 -> 0x0A040016
-# No /V combination tried with 2026.11 removed that bit, which matches the external report
-# ("do not use the November build; the old one works"). Because a future build could fix this
-# again, the version is only WARNED about - the flags gate stays the single source of truth.
-function Get-EncoderWarning([string]$Info) {
-    $m = [regex]::Match([string]$Info, '^(\d{4})\.(\d{2})')
-    if (-not $m.Success) { return '' }
-    $year = [int]$m.Groups[1].Value
-    $month = [int]$m.Groups[2].Value
-    if (($year -gt 2026) -or ($year -eq 2026 -and $month -ge 11)) {
-        return ('this encoder (v' + $m.Groups[1].Value + '.' + $m.Groups[2].Value +
-            ') is known to add flags bit 27 (/V6344 -> 0x08040012), so the result will be refused at the flags check. ' +
-            'Install RAD Video Tools 2026.06 or older (the maintainer verified 2025.05 and 2026.06).')
-    }
-    return ''
-}
-
 # Human-readable breakdown of the flags word.
 #
 # Evidence level, stated honestly: the /V -> flags NUMBERS below are byte-verified on this
 # machine (same clip, one /V switch at a time). The bit MEANINGS are an inference from those
 # numbers plus RAD's own /V documentation - RAD publishes no flags bit map, so "bits 0-1 =
-# slice mode" etc. must not be quoted as an established fact. What is certain is the
-# acceptance rule: the game only takes 0x40012 from a KB2n container.
+# slice mode" etc. must not be quoted as established facts. Only the two
+# specific tested layouts are supported. Never mask the high byte away.
 #   bits 0-1  steps with the /V slice setting  /V2248->00, 4296->01, 6344->10, 8392->11
 #   bit 2     set only by the HDR /V values    /V270 -> 0x40014, /V270+6144 -> 0x40016
 #   bit 4     set on every KB2* output seen so far (KB2j/KB2m files never set bit 18)
@@ -274,7 +253,7 @@ function Describe-Flags([uint32]$Flags, [string]$Magic = '') {
     if ($Flags -band 0x4) { $parts += 'bit 2 set (HDR /V value)' }
     if ($Flags -band 0x10) { $parts += 'bit 4 set' } else { $parts += 'bit 4 CLEAR (never seen on a KB2* output)' }
     if ($Flags -band 0x40000) { $parts += 'bit 18 set' } else { $parts += 'bit 18 CLEAR (never seen on a KB2n output)' }
-    if ($Flags -band 0x8000000) { $parts += 'bit 27 set (RAD Video Tools 2026.11 writes it; 2025.05/2026.06 never do)' }
+    if ($Flags -band 0x8000000) { $parts += 'bit 27 set (observed with the tested RAD 2026.11 and 2026.12 builds)' }
     $knownMask = [uint32]::MaxValue -bxor [uint32]0x8040017   # every bit except 0-1, 2, 4, 18, 27
     $unknown = $Flags -band $knownMask
     if ($unknown) { $parts += ('bits not measured anywhere 0x' + $unknown.ToString('X')) }
@@ -489,14 +468,14 @@ function Find-Hd2GameDir {
     return $null
 }
 
-function Find-BinkDll([string]$InstallDir) {
-    # An explicit installation takes priority over the local default.
+function Find-BinkDll([string]$InstallDir, [switch]$RequireGame) {
+    # Never substitute a tools-folder DLL for an extended-format build.
     $local = Join-Path $Bink 'bink2w64.dll'
-    if (-not $GameDir -and (Test-Path -LiteralPath $local -PathType Leaf)) { return $local }
+    if (!$RequireGame -and !$GameDir -and (Test-Path -LiteralPath $local -PathType Leaf)) { return $local }
     # b) the copy every Helldivers 2 installation already ships
     if ($InstallDir) {
         $dll = Join-Path $InstallDir 'bin\bink2w64.dll'
-        if (Test-Path -LiteralPath $dll) { return $dll }
+        if (Test-Path -LiteralPath $dll -PathType Leaf) { return $dll }
     }
     return $null
 }
@@ -507,13 +486,17 @@ W "=== HD2 intro mod generator ===" "Cyan"
 if (-not (Test-Path -LiteralPath $Video)) { W "[FATAL] input not found: $Video" "Red"; Stop-Script 1 }
 
 $rv = Find-Radvideo64Path $Root
+$radIdentity = $null
 $rvInfo = 'not found'
 if ($rv) {
     $radIdentity = Get-ToolIdentity $rv
     $rv = $radIdentity.Path
     $rvInfo = Format-EncoderIdentity $radIdentity
 }
-$rvWarn = Get-EncoderWarning $rvInfo
+$radCompatibility = Get-RadCompatibility $radIdentity
+$extendedRad = $radCompatibility.Status -ceq 'EXTENDED'
+$requiredFlags = $radCompatibility.ExpectedFlags
+$requiredText = '0x' + $requiredFlags.ToString('X8')
 $py     = Find-Python
 $ww = $null
 if (-not $Wem) {
@@ -605,13 +588,16 @@ foreach ($b in $builtin) {
 }
 
 if ($verboseDeps) { W "[2] radvideo64 (video encoder)" "Yellow" }
-if ($rv) { W "  [OK]   $rv  (v$rvInfo)" "Green" }
-else { W "  [MISS] Install RAD Video Tools (free) from https://www.radgametools.com/bnkdown.htm" "Red"
-       W "         or drop radvideo64.exe into: $Root" "Red" }
-# Warn on every run, cached or not: this one costs the user an entire encode if it is missed.
-if ($rvWarn) {
-    W "  [WARN] $rvWarn" "Yellow"
-    W "         Check the version: right-click radvideo64.exe -> Properties -> Details" "DarkGray"
+if ($rv) {
+    W "  [OK]   $rv  (v$rvInfo)" "Green"
+    $advice = Get-RadAdvice $radCompatibility
+    if ($extendedRad -or $radCompatibility.Status -eq 'UNTESTED' -or $verboseDeps) {
+        W "  [RAD]  $advice" "DarkGray"
+    }
+} else {
+    W "  [MISS] RAD Video Tools. Keep a working 2025.05 or 2026.06 build if available." "Red"
+    W "         RAD 2026.11 and 2026.12 support requires a tested build and the game decoder." "Yellow"
+    W "         https://www.radgametools.com/bnkdown.htm or place radvideo64.exe in: $Root" "DarkGray"
 }
 
 if ($verboseDeps) { W "[3] python (packager)" "Yellow" }
@@ -649,9 +635,9 @@ if ($Wem) {
     W "         OR pass a ready-made .wem via -Wem to skip Wwise entirely." "Yellow"
 }
 
-# Keep the existing -Wem option for building without a local decoder.
+# Only the standard format supports the existing -Wem exception.
 if ($verboseDeps) { W "[6] bink2w64.dll (full video decode)" "Yellow" }
-$binkDll = Find-BinkDll $gameDirFound
+$binkDll = Find-BinkDll $gameDirFound -RequireGame:$extendedRad
 if ($binkDll) {
     if ($verboseDeps -or $GameDir) { W "  [OK]   $binkDll" "Green" }
 } else {
@@ -660,7 +646,9 @@ if ($binkDll) {
 
 # ---- hard blockers ----
 $fatal = @()
-if (-not $binkDll -and -not $Wem) { $fatal += 'game decoder missing (provide -GameDir)' }
+if (!$binkDll -and $extendedRad) {
+    $fatal += 'game decoder missing for extended RAD output (provide -GameDir even with -Wem)'
+} elseif (!$binkDll -and !$Wem) { $fatal += 'game decoder missing (provide -GameDir)' }
 if ($Num -lt 0) { $fatal += 'patch number must be non-negative' }
 if (-not $builtinOk) { $fatal += 'built-in assets missing (incomplete package)' }
 if (-not $rv)        { $fatal += 'radvideo64.exe missing' }
@@ -743,11 +731,12 @@ Test-Hd2BuildSpace $spacePlan $OutRoot $Out
 $radCheck = @{
     Encoder=$radIdentity; Ffmpeg=$ffmpegExe; EncodeScript=$EncodePs1; Verifier=$BinkTest
     Decoder=$binkDll; CacheDir=$cacheDir; ForceRebuild=[bool]$ForceRebuild
-    NoCache=[bool]$NoCache; AllowMissingDecoder=[bool]$Wem
+    NoCache=[bool]$NoCache; AllowMissingDecoder=([bool]$Wem -and !$extendedRad)
 }
 # Check before a possibly long adaptation. For direct inputs a verified
-# L2 hit uses no encoder, so defer the probe until after the cache lookup.
-if ($media.Filter) { Invoke-RadPreflight @radCheck }
+# L2 hit can skip the probe only for the standard format.
+$earlyProbe = $media.Filter -or $extendedRad
+if ($earlyProbe) { Invoke-RadPreflight @radCheck }
 
 $BuildWork = Join-Path $OutRoot ("work-" + $BuildId)
 New-Item -ItemType Directory -Path $BuildWork -Force | Out-Null
@@ -791,7 +780,7 @@ elseif ($ForceRebuild) { Write-Host 'HD2_CACHE|L2|FORCE' }
 elseif ($bk2Hit) { Write-Host 'HD2_CACHE|L2|HIT' }
 else { Write-Host 'HD2_CACHE|L2|MISS' }
 if (-not $bk2Hit) {
-    if (-not $media.Filter) { Invoke-RadPreflight @radCheck }
+    if (!$earlyProbe) { Invoke-RadPreflight @radCheck }
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EncodePs1 -Video $Video -Output $Bk2 -EncoderPath $rv -ExpectedSHA256 $radIdentity.SHA256 -EstimatedBk2Bytes $spacePlan.Bk2
     if ($LASTEXITCODE -ne 0) { W "[FATAL] encode failed" "Red"; Stop-Script 1 }
     if (-not (Test-Path -LiteralPath $Bk2) -or (Get-Item -LiteralPath $Bk2).Length -eq 0) { W "[FATAL] encode produced no output" "Red"; Stop-Script 1 }
@@ -805,11 +794,9 @@ function Reject-Bk2CacheHit {
     }
 }
 
-# flags check (must be 0x40012)
-# Raised to a hard gate in v1.1.0 after a bit-level comparison: 0x40010 crashes the game.
-# v1.3.0: the check now reports WHAT the flags mean and WHICH encoder build wrote them,
-# because a bare "flags=0x..." line (the shape of the only external bug report so far,
-# flags=0x8040012) cannot be diagnosed without the encoder identity.
+# Validate the complete flags word on fresh encodes AND cache hits.
+# In particular 0x40010 is never acceptable. Extended output needs the
+# selected, tested encoder, the correct frame table and native decoding.
 $header = New-Object byte[] 0x50
 # Keep the checked bytes stable until packaging and cache publication finish.
 $Bk2Lock = [IO.File]::OpenRead($Bk2)
@@ -818,20 +805,29 @@ if ($bytesRead -eq $header.Length) {
     $magic = [Text.Encoding]::ASCII.GetString($header, 0, 4)
     $flags = [BitConverter]::ToUInt32($header, 0x24)
     $expectedFrames = [BitConverter]::ToUInt32($header, 8)
-    if ($magic -ceq 'KB2n' -and $flags -eq 0x40012 -and $expectedFrames -gt 0) {
-        W "  [OK]   flags=0x40012 (game-compatible)" "Green"
+    if ($magic -ceq 'KB2n' -and $flags -eq $requiredFlags -and $expectedFrames -gt 0) {
+        if ($extendedRad) {
+            try {
+                Assert-RadExtendedHeader -Stream $Bk2Lock -Frames $expectedFrames
+            } catch {
+                Reject-Bk2CacheHit
+                Move-FailedOutput -Dir $BuildWork -Reason $_.Exception.Message
+                throw
+            }
+        }
+        W "  [OK]   flags=$requiredText (header verified)" "Green"
     } else {
         Reject-Bk2CacheHit
-        $diff = $flags -bxor [uint32]0x40012
+        $diff = $flags -bxor $requiredFlags
         $flagsText = Describe-Flags $flags $magic
         $reason = if ($magic -cne 'KB2n') { 'encoded .bk2 does not have the KB2n signature' }
                   elseif (-not $expectedFrames) { 'encoded .bk2 has zero frames' }
-                  else { 'encoded .bk2 has flags=0x' + $flags.ToString('X8') + ' instead of 0x40012' }
+                  else { 'encoded .bk2 has flags=0x' + $flags.ToString('X8') + ' instead of ' + $requiredText }
         W "  [FATAL] $reason" "Red"
-        W ("          container: " + $(if ($magic) { $magic } else { 'unreadable' }) + "   differing bits vs 0x40012: 0x" + $diff.ToString('X8')) "Red"
+        W ("          container: " + $(if ($magic) { $magic } else { 'unreadable' }) + "   differing bits vs $requiredText - 0x" + $diff.ToString('X8')) "Red"
         W ("          decoded: " + $flagsText) "Red"
         W "          Refusing to produce a mod that can crash the game." "Red"
-        # ---- write a report the user can paste back verbatim ----
+        # ---- detailed local report, includes full paths ----
         # fps is formatted with the invariant culture: "{0:N2}" turns 59.94 into "59,94" on
         # a de-DE machine, which then looks like a different number in the report.
         $inv = [System.Globalization.CultureInfo]::InvariantCulture
@@ -851,30 +847,26 @@ if ($bytesRead -eq $header.Length) {
         if ($bk2Hit) { $rep += 'cache     : rejected cached video' }
         $rep += ('encoder   : ' + $rv + '  (v' + $rvInfo + ')')
         $rep += ('sha256    : ' + $radIdentity.SHA256)
-        if ($rvWarn) { $rep += ('advice    : ' + $rvWarn) }
+        $rep += ('history   : ' + $radCompatibility.Status + ' - ' + $advice)
         $rep += ('container : ' + $(if ($magic) { $magic } else { 'unreadable' }) + '  (the game only accepts KB2n)')
         $rep += ('command   : radvideo64.exe bink2c "<in>" "<out>" ' + $RadSwitch)
-        $rep += ('flags     : 0x' + $flags.ToString('X8') + '   expected 0x40012   diff 0x' + $diff.ToString('X8'))
+        $rep += ('flags     : 0x' + $flags.ToString('X8') + '   expected ' + $requiredText + '   diff 0x' + $diff.ToString('X8'))
         $rep += ('decoded   : ' + $flagsText)
-        $rep += ('expected  : ' + (Describe-Flags ([uint32]0x40012) $magic) + '   (what the game wants)')
+        $rep += ('expected  : ' + (Describe-Flags $requiredFlags $magic) + '   (selected encoder profile)')
         $rep += ''
         $rep += 'Measured /V -> flags values on the maintainer machine (same clip, one switch at a time):'
         $rep += '  no /V -> 0x40010   /V2248 -> 0x40010   /V4296 -> 0x40011   /V6344 -> 0x40012'
         $rep += '  /V8392 -> 0x40013  /V270  -> 0x40014   /V270+6144 -> 0x40016  /V201 -> 0x00000010'
         $rep += 'The bit MEANINGS above are inferred from those numbers plus the way RAD names its'
         $rep += '/V switches (no public flags bit map exists) - they are not read out of the format.'
-        $rep += 'Only the acceptance rule is verified: the game takes 0x40012 from a KB2n container,'
-        $rep += 'and 0x40010 crashes in game.'
-        $rep += 'Encoders verified to write 0x40012 with /V6344 (same source clip):'
-        $rep += '  RAD Video Tools 2025.05  (sha256 00df5b03a4e5...)   OK'
-        $rep += '  RAD Video Tools 2026.06  (sha256 783c15fd5b35...)   OK'
-        $rep += '  RAD Video Tools 2026.11  (sha256 c14a2c016f7e...)   WRITES 0x08040012 - do not use'
-        $rep += 'On 2026.11 no /V combination avoided the extra bit (measured /V200, /V2248,'
-        $rep += '/V6344, /V8392, /V270 - all keep it), so installing an older build is the fix.'
-        $rep += ''
-        $rep += 'Please send this file back together with:'
-        $rep += '  - the RAD Video Tools installer version you used (right-click radvideo64.exe -> Details)'
-        $rep += '  - whether you changed any setting inside the Bink Video Compressor window'
+        $rep += '0x40010 previously caused game crashes. Preserve and validate the whole header.'
+        $rep += '0x08040012 requires an extended frame index and full game decoder verification.'
+        $rep += 'Measured RAD builds with /V6344 (full executable SHA-256):'
+        foreach ($build in Get-RadBuildHistory) {
+            $rep += ('  RAD ' + $build.Version + '  ' + $build.SHA256 + '  ' + $build.Flags)
+        }
+        $rep += 'An untested build needs a real probe. Never infer flags from a version number.'
+        $rep += 'Keep this report local. Share a reviewed diagnostic export instead.'
         $rep += 'Do NOT hand-patch the header: only a re-encode with a correct encoder is verified.'
         $repFile = Join-Path $LogDir ('flags-mismatch-' + $stamp + '.txt')
         try { Set-Content -LiteralPath $repFile -Value $rep -Encoding utf8 } catch { }
@@ -946,14 +938,12 @@ if (-not $binkDll) {
     New-Item -ItemType Directory -Path $BinkWorkDir | Out-Null
     Copy-Item -LiteralPath $BinkTest,$binkDll -Destination $BinkWorkDir
     $BinkWorkTest = Join-Path $BinkWorkDir 'binktest.exe'
-    $decoded = $false
-    & $BinkWorkTest $Bk2 | ForEach-Object {
+    $decodeLines = @(& $BinkWorkTest $Bk2 | ForEach-Object {
         W $_ "DarkGray"
-        if ($_ -ceq "HD2_DECODE_OK frames=$expectedFrames total=$expectedFrames" -and $expectedFrames -gt 0) {
-            $decoded = $true
-        }
-    }
+        $_
+    })
     $decodeExit = $LASTEXITCODE
+    $decoded = Test-RadDecodeProof $decodeLines $expectedFrames $decodeExit
     if ($decodeExit -ne 0 -or -not $decoded) {
         Reject-Bk2CacheHit
         W "  [FATAL] full-frame decode failed or incomplete. Check the decoder and binktest.exe." "Red"
@@ -980,7 +970,14 @@ $packageBytes = Measure-Hd2PackageBytes (Get-Item -LiteralPath $Base).Length (Ge
 $packBudget = $packageBytes
 if ($Zip) { $packBudget += $packageBytes + 1MB }
 Assert-Hd2SpaceBudget PACK (Get-Hd2VolumeSpace $packDir) $packBudget $packageBytes
-& $py $MakePatchPy --wem $WemFile --v2 $Bk2 --v1 $V1 --base $Base --out $packDir --num $Num
+$formatArgs = @()
+if ($extendedRad) {
+    if (!$decoded -or !$BinkWorkDir) { throw 'Missing extended video decode result.' }
+    # Use the same verified copy of the DLL. The packager validates the
+    # encoder and the exact extended layout independently before publication.
+    $formatArgs = @('--rad-encoder',$rv,'--bink-dll',(Join-Path $BinkWorkDir 'bink2w64.dll'))
+}
+& $py $MakePatchPy --wem $WemFile --v2 $Bk2 --v1 $V1 --base $Base --out $packDir --num $Num @formatArgs
 if ($LASTEXITCODE -ne 0) { W "[FATAL] package failed" "Red"; Stop-Script 1 }
 
 # Publish the whole default directory without overwriting another build.

@@ -81,6 +81,27 @@ try {
     $RadSwitch=$originalSwitch
     Assert-Cache ($bk.Key -eq (New-Bk2CacheEntry $dir (Get-ContentHash $copy) $encoder).Key) 'same actual input'
 
+    # Compare against the pre-extension key using the exact same identity.
+    $extendedEntries = @()
+    foreach ($build in Get-RadBuildHistory) {
+        $identity = [ordered]@{Version=$build.Version; SHA256=$build.SHA256}
+        $legacy = New-VideoCacheEntry $dir 'bk2' ([ordered]@{
+            InputSHA256=$hash; Encoder=$identity; Command='bink2c'; Switch=$RadSwitch
+        })
+        $current = New-Bk2CacheEntry $dir $hash $identity
+        if ($build.Version -in '2026.11','2026.12') {
+            Assert-Cache ($current.Key -cne $legacy.Key) "standard L2 reused for $($build.Version)"
+            Assert-Cache (($current.Recipe | ConvertFrom-Json).ExpectedFlags -eq 0x08040012) 'missing extended flags'
+            $extendedEntries += $current
+            $identity.SHA256 = $other
+            $unknownRecipe = (New-Bk2CacheEntry $dir $hash $identity).Recipe | ConvertFrom-Json
+            Assert-Cache (!$unknownRecipe.ExpectedFlags) 'accepted version without exact hash'
+        } else {
+            Assert-Cache ($current.Key -ceq $legacy.Key) "invalidated standard L2 for $($build.Version)"
+        }
+    }
+    Assert-Cache ($extendedEntries.Count -eq 2 -and $extendedEntries[0].Key -cne $extendedEntries[1].Key) 'extended encoders mixed'
+
     Save-VideoCache $bk $copy $hash
     Assert-Cache (![IO.File]::Exists($bk.Path)) 'unverified BK2 stored'
     $verified = @{Frames=1;DecoderSHA256=$hash;VerifierSHA256=$other}
@@ -97,6 +118,12 @@ try {
     }
     [IO.File]::Delete($adapt.Path)
     Save-VideoCache $bk $copy $hash $verified
+    $extendedEntry = $extendedEntries[0]
+    [IO.File]::Copy($bk.Path,$extendedEntry.Path)
+    Assert-Cache (!(Restore-VideoCache $extendedEntry $target)) 'restored standard recipe for extended output'
+    Save-VideoCache $extendedEntry $copy $hash $verified
+    Assert-Cache ((Restore-VideoCache $extendedEntry $target) -ceq $hash) 'extended cache round trip'
+    [IO.File]::Delete($target)
     Assert-Cache ((Restore-VideoCache $bk $target) -eq $hash) 'cannot restore verified entry'
     [IO.File]::Delete($target)
     Save-VideoCache $bk $copy $hash $verified

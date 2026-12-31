@@ -1,18 +1,27 @@
 # SPDX-License-Identifier: CC-BY-NC-4.0
 # Dot-source after encoder.ps1 and cache.ps1. No user's media enters the probe.
-function Get-RadPreflightEntry($Encoder, $Ffmpeg, $EncodeScript, $Verifier, $Decoder, $CacheDir) {
+function Format-RadPreflightFlags([uint32]$Flags) {
+    if ($Flags -eq 0x40012) { return '0x40012' } # Keep the original V1 spelling.
+    if ($Flags -eq 0x08040012) { return '0x08040012' }
+    throw 'Unknown RAD preflight flags.'
+}
+
+function Get-RadPreflightEntry($Encoder, $Ffmpeg, $EncodeScript, $Verifier, $Decoder, $CacheDir,
+    $Compatibility=(Get-RadCompatibility $Encoder)) {
+    $flagsText = Format-RadPreflightFlags $Compatibility.ExpectedFlags
     # Include the probe itself (sample settings, frame count and validation rules).
     # Only the digest is persisted. This single marker is independent of L1/L2.
     $entry = New-VideoCacheEntry $CacheDir 'rad' ([ordered]@{
         Encoder=$Encoder; Command='bink2c'; Switch=$RadSwitch
-        ProbeSHA256=(Get-ContentHash $PSCommandPath)
+        ProbeSHA256=(Get-ContentHash $PSCommandPath); Flags=$flagsText
+        HeaderCheckSHA256=(Get-ContentHash (Join-Path $PSScriptRoot 'encoder.ps1'))
         WrapperSHA256=(Get-ContentHash $EncodeScript)
         Ffmpeg=(Get-ToolIdentity $Ffmpeg)
         Decoder=(Get-ToolIdentity $Decoder); Verifier=(Get-ToolIdentity $Verifier)
     })
     return [pscustomobject]@{
         Path=(Join-Path $CacheDir 'rad-preflight-v1.ok')
-        Record="HD2_RAD_PREFLIGHT_V1|$($entry.Key)|KB2n|0x40012|DECODED|3"
+        Record="HD2_RAD_PREFLIGHT_V1|$($entry.Key)|KB2n|$flagsText|DECODED|3"
     }
 }
 
@@ -83,7 +92,12 @@ function Invoke-RadPreflight($Encoder, [string]$Ffmpeg, [string]$EncodeScript, [
     $work = $null
     $locks = [Collections.Generic.List[IO.FileStream]]::new()
     try {
-        if (!$Decoder -and !$AllowMissingDecoder) { throw 'Missing game decoder. Supply -GameDir.' }
+        $compatibility = Get-RadCompatibility $Encoder
+        $extended = $compatibility.Status -ceq 'EXTENDED'
+        $flagsText = Format-RadPreflightFlags $compatibility.ExpectedFlags
+        if (!$Decoder -and ($extended -or !$AllowMissingDecoder)) {
+            throw 'Missing game decoder. Supply -GameDir. Extended RAD output requires full decoding even with -Wem.'
+        }
         # Hold the exact tools used for this decision until verification and publication finish.
         $tools = @($Encoder.Path, $EncodeScript, $Ffmpeg)
         if ($Decoder) { $tools += @($Verifier, $Decoder) }
@@ -92,7 +106,7 @@ function Invoke-RadPreflight($Encoder, [string]$Ffmpeg, [string]$EncodeScript, [
             throw 'RAD encoder changed since the dependency check. Retry the build.'
         }
         if ($CacheDir -and !$NoCache -and $Decoder) {
-            $entry = Get-RadPreflightEntry $Encoder $Ffmpeg $EncodeScript $Verifier $Decoder $CacheDir
+            $entry = Get-RadPreflightEntry $Encoder $Ffmpeg $EncodeScript $Verifier $Decoder $CacheDir $compatibility
             if (Test-RadPreflightRecord $entry) {
                 if (!$ForceRebuild) {
                     Write-Host 'HD2_PREFLIGHT|RAD|HIT'
@@ -126,9 +140,10 @@ function Invoke-RadPreflight($Encoder, [string]$Ffmpeg, [string]$EncodeScript, [
         $magic = [Text.Encoding]::ASCII.GetString($header, 0, 4)
         $flags = [BitConverter]::ToUInt32($header, 0x24)
         $frames = [BitConverter]::ToUInt32($header, 8)
-        if (!$magic.Equals('KB2n') -or $flags -ne 0x40012 -or $frames -ne 3) {
-            throw "Incompatible RAD output ($magic, flags=0x$($flags.ToString('X8')), frames=$frames). Expected KB2n, 0x40012 and 3 frames. Try RAD 2025.05."
+        if (!$magic.Equals('KB2n') -or $flags -ne $compatibility.ExpectedFlags -or $frames -ne 3) {
+            throw "Incompatible RAD output ($magic, flags=0x$($flags.ToString('X8')), frames=$frames). Expected KB2n, $flagsText and 3 frames. Use a tested RAD 2025.05 or 2026.06 build."
         }
+        if ($extended) { Assert-RadExtendedHeader -Stream $stream -Frames $frames }
         if (!$Decoder) {
             Write-Host 'HD2_PREFLIGHT|RAD|HEADER_ONLY'
             Write-Host '[preflight] -Wem without the game decoder. Header only, no verification marker saved.' -ForegroundColor Yellow
@@ -139,11 +154,11 @@ function Invoke-RadPreflight($Encoder, [string]$Ffmpeg, [string]$EncodeScript, [
         [IO.File]::Copy($Verifier, $testExe)
         [IO.File]::Copy($Decoder, (Join-Path $work 'bink2w64.dll'))
         $result = Invoke-RadProbeTool $testExe ('"{0}"' -f $bk2)
-        if ($result.Code -ne 0 -or [Array]::IndexOf($result.Lines, "HD2_DECODE_OK frames=$frames total=$frames") -lt 0) {
+        if (!(Test-RadDecodeProof $result.Lines $frames $result.Code)) {
             throw "Full-frame decode failed or incomplete (exit $($result.Code)). Check binktest.exe and the game decoder."
         }
         if ($entry) { Save-RadPreflightRecord $entry }
-        Write-Host '[preflight] KB2n, flags=0x40012, 3/3 frames decoded.'
+        Write-Host "[preflight] KB2n, flags=$flagsText, 3/3 frames decoded."
         Write-Host 'HD2_PREFLIGHT|RAD|PASS'
     } catch {
         Write-Host 'HD2_PREFLIGHT|RAD|FAIL'
